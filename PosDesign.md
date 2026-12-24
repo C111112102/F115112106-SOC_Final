@@ -291,7 +291,7 @@ insmod /mnt/parking_drv.ko
 
 ---
 
-## 9. 兩週衝刺進度表 (14-Day Sprint Roadmap)
+## 9. 兩週進度表 (14-Day Sprint Roadmap)
 
 | 時程 | 階段重點 | 具體產出與驗收目標 | 狀態 |
 | :--- | :--- | :--- | :---: |
@@ -301,16 +301,3 @@ insmod /mnt/parking_drv.ko
 | **Day 9～11** | Linux 驅動與主程式 | 完成 `parking_drv.ko`（動態映射 SPI #61）與 `edge_app.c`（OCR 模板比對 + 雙執行緒 Google 試算表串接） | `[ ]` |
 | **Day 12～13** | 上板驗收與 PPA 實測 | 跑完第 7.2 節測試、截圖波形與試算表紀錄，完成 `sw_baseline.c` 加速倍率與 `#access` 回填 | `[ ]` |
 | **Day 14** | 報告收尾與口試演練 | 補齊所有實測數值，確認每位組員均能完整講解負責方塊之 FSM、暫存器與中斷清除機制 | `[ ]` |
-
----
-
-## 10. 發表口試檢核重點 (Presentation Q&A Checklist)
-
-1. **為何暫存器位址寬度需從 HW2 的 4 擴增為 6？**
-   原本 `C_S00_AXI_ADDR_WIDTH = 4` 僅支援 4 個 32-bit 暫存器（`0x00`～`0x0C`）；本系統擴充至 10 個暫存器（`0x00`～`0x24`），改用 6-bit 位址寬度以 `awaddr[5:2]` 解碼，可覆蓋 16 個暫存器空間。
-2. **為何 `B3` 讀取計數（Beats）與 Burst 交易次數要區分？**
-   `REG_RD_CNT` 累加 `RVALID && RREADY` 反映實際搬運字組數（`307,200` words），除以 `BURST_LEN = 16` 即得實際發起的 AXI 讀取交易次數（`19,200` bursts），同時因 `B4` 採單次串流不寫回中間圖，`REG_WR_CNT` 為 `0`。
-3. **防砸車如何確保 Linux 當機也不落閘？**
-   `B1` 的 `assign gate_actual_open = gate_open_cmd | sw6_crush;` 為純硬體組合邏輯，直接控制開發板輸出；只要閘下 `SW6` 為 `1`，軟體無論下達什麼指令均強制維持開啟。
-4. **Google 試算表 `F1` 為何要在 `doGet` 內重置為 `CLOSE`？**
-   避免 `B6` 背景執行緒每 2 秒輪詢一次時重複讀到舊的 `OPEN` 而讓閘門無限開啟，確保單次遠端點擊僅觸發一次放行。
