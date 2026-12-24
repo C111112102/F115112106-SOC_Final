@@ -87,7 +87,7 @@
 | **B7** | Cloud | Google Sheets + Apps Script | JSON POST / HTTP GET | 試算表紀錄、`{"remote_gate_cmd":"OPEN"\|"CLOSE"}` | 紀錄寫入（`doPost`）與 `F1` 讀後重置（`doGet`） |
 
 
-### 4.2 訊號與物理資料對照表（電氣型態 vs. 物理意義）
+### 4.2 訊號與物理資料對照表
 
 ![Zynq-7020 智慧停車場系統架構方塊圖](https://github.com/C111112102/F115112106-SOC_Final/blob/main/image/Gemini_Generated_Image_ef916069ae267baa.jpeg)
 
