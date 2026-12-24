@@ -105,10 +105,11 @@ flowchart LR
 | 介面類別 | 規格與對應位置 | 用途說明 |
 | :--- | :--- | :--- |
 | **AXI4-Lite Slave** | `0x43C0_0000`（`M_AXI_GP0`） | 供 CPU 讀寫控制指令、開關狀態、中斷清除、車牌座標與統計計數器。 |
-| **AXI4-Full Master** | `S_AXI_HP0`（連接 DDR3） | 供 FPGA 主動整批（Burst）搬運影像資料並寫回處理結果。 |
+| **AXI4-Full Master** | `S_AXI_HP0`（連接 DDR3） | 供 FPGA 主動整批（Burst）搬運影像資料並統計 `memory #access`。 |
 | **硬體中斷** | `IRQ_F2P[0]`（SPI ID `#61`） | PL 端感測或運算完成時通知 PS 端 ARM CPU。 |
 | **Linux 裝置節點** | `/dev/parking_io`（`parking_drv.ko`） | 隔離核心空間與使用者空間，提供標準檔案讀寫與中斷等待介面。 |
-| **網路通訊** | `eth0`（HTTP JSON） | 現場板端與雲端伺服器間的紀錄上傳與遠端控制通道。 |
+| **網路通訊** | **USB 網卡（`eth1` / `wlan0`）** | 採用 USB 網卡連線外網（HTTP/HTTPS JSON），免拉長網路線（備援：板載 `eth0`）。 |
+| **雲端資料表** | **Google Sheets + Apps Script** | 以 Google 試算表作為免架站雲端資料庫，透過 Webhook URL 寫入與查詢。 |
 
 #### 雲端 REST API 介面草案
 
@@ -146,7 +147,7 @@ flowchart LR
 | **B4** | PL 端（FPGA） | 車牌影像前處理加速器 | 執行轉灰階、垂直邊緣偵測（Sobel）、二值化與投影統計，輸出車牌邊界框座標。 |
 | **B5** | PS 端（Linux Kernel） | 核心驅動程式（`parking_drv.ko`） | 註冊 `/dev/parking_io`、透過 `ioremap()` 存取暫存器並處理硬體中斷喚醒，擔任軟硬體橋樑。 |
 | **B6** | PS 端（Linux User Space） | 多執行緒邊緣主程式（`edge_parking_app`） | 將即時辨識開閘、SQLite 斷網儲存補傳與遠端開閘輪詢分開執行，避免網路延遲阻塞現場運作。 |
-| **B7** | 雲端 / Web | 雲端後端與網頁監控儀表板 | 提供 REST API、資料庫儲存、剩餘車位統計、即時進出紀錄顯示與遠端強制開閘按鈕。 |
+| **B7** | 雲端試算表 | Google Sheets + Apps Script | 提供 `doPost(e)` 接收車牌紀錄並自動新增一列；提供 `doGet(e)` 供遠端查詢與回傳開閘指令（`OPEN` / `CLOSE`）。 |
 
 ---
 
