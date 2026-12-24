@@ -23,7 +23,7 @@
 
 ### 1.3 系統整體方塊圖（B1～B7）
 
-![Zynq-7020 智慧停車場系統架構方塊圖](docs/system_arch.png)
+![Zynq-7020 智慧停車場系統架構方塊圖]([docs/system_arch.png](https://github.com/C111112102/F115112106-SOC_Final/blob/main/image/Gemini_Generated_Image_032236a64547e4b3.jpeg))
 
 > *內部控制補充*：PL 端除圖示主資料流外，**B2（AXI4-Lite Slave Wrapper）** 亦透過內部訊號線連接 **B3（AXI4-Full Master）**，傳遞 `start`、`img_base`、`img_meta` 並回讀 `mem_rd_cnt`（`0x20`）與 `mem_wr_cnt`（`0x24`）。
 
