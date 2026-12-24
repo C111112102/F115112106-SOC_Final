@@ -23,7 +23,7 @@
 
 ### 1.3 系統整體方塊圖（B1～B7）
 
-![Zynq-7020 智慧停車場系統架構方塊圖](docs/system_arch.png)
+![Zynq-7020 智慧停車場系統架構方塊圖](https://github.com/C111112102/F115112106-SOC_Final/blob/main/image/Gemini_Generated_Image_032236a64547e4b3.jpeg)
 
 > *內部控制補充*：PL 端除圖示主資料流外，**B2（AXI4-Lite Slave Wrapper）** 亦透過內部訊號線連接 **B3（AXI4-Full Master）**，傳遞 `start`、`img_base`、`img_meta` 並回讀 `mem_rd_cnt`（`0x20`）與 `mem_wr_cnt`（`0x24`）。
 
@@ -136,7 +136,7 @@
 
 ### 6.1 檔案架構與建置部署關係圖
 
-![程式與硬體檔案架構關係圖（中文版）](docs/code_structure.png)
+![程式與硬體檔案架構關係圖（中文版）](https://github.com/C111112102/F115112106-SOC_Final/blob/main/image/Gemini_Generated_Image_e907ef5376a11a76.jpeg)
 
 > *補充說明*：執行 `xsim 模擬驗證` 時，除了圖中箭頭指向的 `tb/tb_parking_ip.v` 與 `golden_model.py` 產出之 `.hex` 檔外，亦會一併載入 `rtl/` 內的 5 個 Verilog 檔案進行模擬驗證。
 
