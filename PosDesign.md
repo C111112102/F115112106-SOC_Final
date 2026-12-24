@@ -75,7 +75,7 @@
 ---
 
 ## 4. Analysis / Breakdown（系統功能拆解：B1～B7）
-
+### 4.1
 | 編號 | 所屬層級 | 模組名稱 | 主要輸入 (Inputs) | 主要輸出 (Outputs) | 核心職責 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **B1** | PL（RTL） | `sensor_gate_ctrl` | `sws_8bits`, `accel_done_pulse`, `gate_open_cmd`, `irq_clr` | `irq_out`, `irq_cause[1:0]`, `gate_actual_open`, `leds_8bits` | 2-FF 同步、雙來源中斷鎖存/清除、防砸 OR 互鎖 |
@@ -85,6 +85,26 @@
 | **B5** | PS（Kernel） | `parking_drv.ko` | `/dev/parking_io` 呼叫、`IRQ #61` | `wait_queue` 喚醒、`parking_evt` 結構 | `ioremap`、動態映射 SPI `#61`、ISR 與阻塞讀寫 |
 | **B6** | PS（User） | `edge_app.c` | `/dev/parking_io`、DDR3 影像、試算表回應 | 開閘指令、JSON POST、2 秒 GET 輪詢 | 雙執行緒處理 OCR/開閘與遠端輪詢 |
 | **B7** | Cloud | Google Sheets + Apps Script | JSON POST / HTTP GET | 試算表紀錄、`{"remote_gate_cmd":"OPEN"\|"CLOSE"}` | 紀錄寫入（`doPost`）與 `F1` 讀後重置（`doGet`） |
+
+
+### 4.2 訊號與物理資料對照表（電氣型態 vs. 物理意義）
+
+![Zynq-7020 智慧停車場系統架構方塊圖](https://github.com/C111112102/F115112106-SOC_Final/blob/main/image/Gemini_Generated_Image_ef916069ae267baa.jpeg)
+
+| 連線路徑 | 圖上標示 | 電氣 / 資料型態 | 實際物理資料與單位說明 |
+| :--- | :--- | :--- | :--- |
+| **`SW7 / SW6` → `B1`** | `3.3V 數位電位` | 外部 `LVCMOS33` 直流電位（非同步輸入） | **車輛存在狀態（布林邏輯）**：`0 V`（邏輯 `0`）＝無車／閘下淨空；`3.3 V`（邏輯 `1`）＝`SW7`（`J20`）入口壓線進場 或 `SW6`（`H20`）閘下有車遮擋。*(正式停車場現場需透過光耦合將地感／紅外線 12V/24V 乾接點轉為 3.3V)* |
+| **`B1` → `LED0 閘門`** | `3.3V 驅動輸出` | 外部 `LVCMOS33` 直流驅動輸出 | **柵欄機致動狀態**：`0 V`（`LED0` 熄滅）＝落閘；`3.3 V`（`LED0` `M15` 點亮）＝開閘。硬體直接以 `gate_open_cmd \| sw6_crush` 驅動。*(現場實接須經繼電器切換馬達電源)* |
+| **`B1` → `B5`** | `IRQ #61 (高位準鎖存)` | 晶片內部 1-bit 事件訊號線（`IRQ_F2P[0]`） | **「有事件發生」的中斷通知**：本身不帶數值，從 `0 → 1` 拉高後保持鎖存，通知 ARM CPU 立刻停下手邊工作；需由 ISR 寫 `0x08[0]=1` 才拉回 `0` |
+| **`B4` → `B1`** | `done_irq 單拍脈衝` | FPGA 內部 1-bit 同步脈衝（寬度 1 個 `clk`，100 MHz 下為 `10 ns`） | **單幀運算完成事件**：代表整張影像已掃完且 ROI 座標已穩定鎖存，可觸發 `B1` 拉高 `IRQ #61` |
+| **`B2` ↔ `B1`** | `ctrl/clr 脈衝` / `status 位元` | FPGA 內部 1-bit 同步邏輯位元 | **控制命令與狀態旗標**：`start_accel` 與 `irq_clr` 為單拍觸發脈衝；`gate_open_cmd` 為持續位準；回傳之 `irq_cause[1:0]` 區分是「進場」還是「算完」 |
+| **`B2` ↔ `B3`** | `位址/計數 (32-bit)` | FPGA 內部 32-bit 無號整數匯流排 | **記憶體位置與存取次數**：`img_base` 為 DDR3 實體起始位址（如 `0x10000000`）；`img_meta` 為影像寬高（像素數）；`mem_rd_cnt` / `mem_wr_cnt` 為實際匯流排讀寫拍數（單位：Beats，用於 PPA `#access` 分析） |
+| **`DDR3` ↔ `B3`** | `S_AXI_HP0 (Burst-16 / 64B)` | DDR3 SDRAM 電容位元 ↔ 晶片內部 32-bit AXI4-Full 匯流排 | **原始影像記憶體區塊**：每筆 Burst 連續搬運 `16 × 4 Bytes = 64 Bytes`；每個 32-bit Word 裝 1 顆像素（`0x00RRGGBB`），整張 `640 × 480` 共 `307,200` Words（約 `1.17 MB`） |
+| **`B3` → `B4`** | `RGB888 像素 (0–255)` | 24-bit 同步平行串流（搭 `pix_valid` / `frame_done`） | **光的紅／綠／藍亮度取樣值**：由左至右、由上至下逐拍輸入（`R=[23:16]`, `G=[15:8]`, `B=[7:0]`，範圍 `0` 最暗～`255` 最亮），進入 `B4` 後再轉為灰階亮度與垂直邊緣梯度 `\|Gx\|` |
+| **`B4` → `B2`** | `ROI 16-bit 座標` | 4 組 16-bit 無號整數（打包進 `0x10`、`0x14`） | **影像平面空間位置（單位：Pixel）**：以左上角 `(0, 0)` 為原點，`X_min/X_max`（`0～639`）與 `Y_min/Y_max`（`0～479`）界定車牌矩形邊界框 |
+| **`B2` ↔ `B5`** | `M_AXI_GP0 (32-bit 讀寫)` | 晶片內部 AXI4-Lite 匯流排（基底位址 `0x43C0_0000`） | **控制與狀態暫存器數值**：CPU 以 32-bit 字組讀寫暫存器（`0x00`～`0x24`），包含控制開關、中斷清除、車牌座標、影像位址與記憶體存取次數 |
+| **`B5` ↔ `B6`** | `/dev/parking_io (struct)` | RAM 內的二進位結構體（非實體電線，經 `copy_to/from_user` 傳遞） | **事件與命令資料包**：`parking_evt`（20 Bytes：狀態、ROI、讀寫計數）與 `parking_cmd`（12 Bytes：控制位元、DDR 位址、寬高） |
+| **`B6` ↔ `B7`** | `HTTPS POST` / `GET` | UTF-8 JSON 純文字封包 → TLS/TCP/IP → USB 網卡電訊號／無線電波 | **業務紀錄與遠端指令**：`POST` 上傳車牌字串、通行狀態、系統辨識耗時（單位：`ms`）；`GET` 回傳雲端 `F1` 儲存格的開關閘控制字串（`"OPEN"` / `"CLOSE"`） |
 
 ---
 
