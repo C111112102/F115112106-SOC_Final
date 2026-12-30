@@ -165,7 +165,7 @@ flowchart TB
 
 ---
 
-## 3. 系統分層拆解與「A 方塊」規格卡 (Analysis / Breakdown)
+## 3. 系統分層拆解與「方塊」規格卡 (Analysis / Breakdown)
 
 > **工程規範說明**：本節僅負責「功能切分與方塊介面規格」，運算量、Memory `#access` 與 PPA 效能評估統一置於 **第 7 節**（設計後分析）。
 
