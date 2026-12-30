@@ -1,268 +1,498 @@
-# 系統晶片設計實習期末專題：智慧停車場車牌辨識與雲端遠端監控系統
+# 基於 Zynq-7020 SoC 之智慧停車場車牌辨識、雲端試算表同步與遠端監控系統
 
-> **目前進度：已完成選題定案、規格書（Specifications）、系統拆解（Analysis / Breakdown）、設計階段（Design）與全模組程式碼骨架（Code Skeleton），準備進入完整實作與驗證（Verification）階段。**
-
----
-
-## 1. 專案總覽與進度 (Project Overview & Status)
-
-### 1.1 專題目標
-
-本專題採用 **e-elements Zynq-7020 (`xc7z020clg484-1`)** 開發板，實作軟硬體協同運作的智慧停車場系統。當車輛壓到入口感應線（Demo 以 `SW7` 模擬）時，FPGA（PL 端）立即偵測並觸發硬體中斷（`IRQ_F2P[0]` / SPI `#61`），透過 AXI4-Full Master 主動從 DDR3 讀取影像、加速定位車牌邊界框（ROI），再交由 ARM Linux（PS 端）執行輕量 OCR 字元比對、控制閘門開關（具硬體層防砸車安全互鎖），並透過 **USB 網卡** 以 HTTPS JSON 將進出紀錄寫入 **Google 試算表** 與輪詢遠端開閘指令。
-
-### 1.2 開發進度追蹤
-
-| 階段 | 文件 / 產出內容 | 目前狀態 |
-| :--- | :--- | :---: |
-| **前置基礎（HW2～HW4）** | 自訂 AXI4-Lite IP、中斷驗證、PetaLinux 純開機、動態掛載驅動 | 已完成驗證 |
-| **Specifications（規格書）** | 功能、效能、介面（含 USB 網卡 / Google 試算表）、驗證腳本、限制 | 已定案（第 3 節） |
-| **Analysis / Breakdown** | B1～B7 軟硬體模組分工與職責拆解 | 已定案（第 4 節） |
-| **Design（設計文件）** | 系統架構圖、統一暫存器映射表、FSM、AoV 流程圖 | 已定案（第 5 節） |
-| **Code（程式碼架構與骨架）** | 中文架構關係圖 + `rtl/`、`constraints/`、`tb/`、`driver/`、`app/`、`cloud/` 骨架 | 已建立（第 6 節） |
-| **Verification（驗收與加分）** | 期待值 vs. 實測值比較表、PPA 與 `memory #access` 數據 | 待實測回填 |
-
-### 1.3 系統整體方塊圖（B1～B7）
-
-![Zynq-7020 智慧停車場系統架構方塊圖](https://github.com/C111112102/F115112106-SOC_Final/blob/main/image/Gemini_Generated_Image_032236a64547e4b3.jpeg)
-
-> *內部控制補充*：PL 端除圖示主資料流外，**B2（AXI4-Lite Slave Wrapper）** 亦透過內部訊號線連接 **B3（AXI4-Full Master）**，傳遞 `start`、`img_base`、`img_meta` 並回讀 `mem_rd_cnt`（`0x20`）與 `mem_wr_cnt`（`0x24`）。
-
-### 1.4 專案範圍與方案決策紀錄
-
-* **最終定案主題**：智慧停車場車牌辨識與雲端遠端監控系統（兩週 MVP 版）。
-* **已放棄之舊構想**：先前評估的「救護車車牌測距」與「H.264 影像壓縮」不納入本專題範圍。
-* **網路與雲端簡化定案**：為於兩週內快速落地，網路介面採用 **USB 網卡（`eth1` / `wlan0`，備援板載 `eth0`）**，雲端儲存與遠端指令採用 **Google Sheets + Apps Script Web App**（取代原 Flask + SQLite 伺服器規劃）。
+> 本報告依據 **PS / PL 軟硬體分層架構**、**「A 方塊」模組規格範本（inputs / outputs / param / method）** 以及 **軟硬體效能基準比較架構（Cold Read / Warm Cache）** 編寫，並完整對齊課程要求之 AXI Wrapper（Master / Slave）、RTL Modules、Linux Kernel Driver（IRQ）與 PPA / Memory `#access` 驗證流程。
 
 ---
 
-## 2. 開發環境與前置基礎 (Environment & Prior Work)
+## 目錄
 
-* **硬體平台**：e-elements Zynq-7020 (`xc7z020clg484-1`)
-* **硬體工具**：Vivado 2018.3（Windows 環境）
-* **嵌入式系統環境**：Windows WSL2（Ubuntu-18.04）搭配常駐 Docker 容器（`plnx_dev`）與 PetaLinux 2018.3
-* **Linux 核心版本**：`4.14.0-xilinx-v2018.3`
-
-### 2.1 HW2～HW4 已驗證基礎總覽
-
-| 作業階段 | PS 端（軟體 / 作業系統） | PL 端（硬體 / FPGA） | 本專題沿用之核心能力 |
-| :--- | :--- | :--- | :--- |
-| **HW2** | 裸機 C 程式、GIC 與 ISR | 自訂 AXI4-Lite IP `myip_v1_0`（`0x43C0_0000`） | 自訂 IP 打包、暫存器讀寫、`IRQ_F2P[0]`（SPI `#61`）觸發與寫 `0x08` 手動清除 |
-| **HW3** | PetaLinux 2018.3 產出純開機 `BOOT.BIN` 與 `image.ub` | 維持開機不燒錄 PL 之乾淨狀態 | SD 卡（FAT32）嵌入式 Linux 獨立開機流程（免重編直接沿用） |
-| **HW4** | 核心驅動模組 `blink.ko` + 測試程式 | Linux FPGA Manager 動態燒錄 `.bit.bin` | 分離式載入架構、`ioremap()`、GIC SPI `#61` 動態映射與 `miscdevice` 介面 |
+1. [專案總覽與 PS / PL 軟硬體分層架構](#1-專案總覽與-ps--pl-軟硬體分層架構)
+2. [工程需求規格書 (Specifications)](#2-工程需求規格書-specifications)
+3. [系統分層拆解與「A 方塊」規格卡 (Analysis / Breakdown)](#3-系統分層拆解與a-方塊規格卡-analysis--breakdown)
+4. [詳細設計：暫存器、FSM、流程圖與 API 契約 (Design)](#4-詳細設計暫存器fsm流程圖與-api-契約-design)
+5. [專案目錄、建置部署與核心程式碼骨架 (Code Structure)](#5-專案目錄建置部署與核心程式碼骨架-code-structure)
+6. [驗證與測試報告 (Verification: Expected vs. Measured)](#6-驗證與測試報告-verification-expected-vs-measured)
+7. [Bonus：PS vs. PL 效能分析、PPA 與 Memory `#access`](#7-bonusps-vs-pl-效能分析ppa-與-memory-access)
+8. [開源授權合規表與系統限制 / 後續擴充](#8-開源授權合規表與系統限制--後續擴充)
 
 ---
 
-## 3. Specifications（工程需求規格書 — 兩週 MVP 定案版）
+## 1. 專案總覽與 PS / PL 軟硬體分層架構
 
-### 3.1 功能需求 (Functional Requirements, FR)
+### 1.1 專案簡介與團隊分工
 
-| 編號 | 項目 | 需求說明 |
+本專案基於 **Xilinx Zynq-7020 SoC（xc7z020clg484-1）**，採軟硬體協同設計（HW/SW Co-design）實作智慧停車場入口車牌定位辨識、硬體防砸安全互鎖、本地離線快取、Google 試算表雲端同步與遠端強制開閘功能。開發流程承襲課程 **HW2（自訂 AXI IP 與中斷）→ HW3（PetaLinux 2018.3 分離式開機）→ HW4（`.ko` 核心模組與 `/dev` 裝置檔）** 基礎，將核心影像定位運算卸載至 PL 端，並在 PS 端保留純軟體對照組以進行量化加速比驗證。
+
+| 組員 | 學號 | 主要負責分層與交付項目 |
 | :--- | :--- | :--- |
-| **FR-01** | 進場感測與硬體中斷 | 車輛壓線（Demo：`SW7` 上升緣）時，PL 端雙級同步並拉高 `IRQ_F2P[0]` 通知 PS 端。 |
-| **FR-02** | 車牌影像加速定位 | 針對 `640 × 480` 影像，由 PL 端主動從 DDR3 單次掃描執行 RGB2Gray、Sobel 垂直邊緣（`\|Gx\|`）、二值化與列投影，輸出 `(X_min, X_max, Y_min, Y_max)`。 |
-| **FR-03** | 車牌字元辨識（OCR） | PS 端收到完成中斷後，讀取 ROI 座標並裁切車牌區域執行輕量模板比對，輸出車牌字串（無法辨識標記 `UNKNOWN`）。 |
-| **FR-04** | 閘門開關與防砸互鎖 | PL 端以硬體邏輯 **`gate_actual_open = gate_open_cmd \| sw6_crush`** 保護，防砸感測（`SW6`）為 `1` 時強制不落閘。 |
-| **FR-05** | 雲端紀錄寫入 | B6 透過 USB 網卡以 HTTPS JSON `POST` 至 Google Apps Script（`doPost`），自動新增試算表紀錄。 |
-| **FR-06** | 遠端查詢與手動開閘 | 管理員在 Google 試算表 `F1` 填入 `OPEN`；B6 每 2 秒 `GET`（`doGet`）讀取並開閘放行，雲端同步重置 `F1` 為 `CLOSE`。 |
+| [組員 1] | [學號] | PL 硬體層（B1～B4 RTL、Vivado Block Design、XDC 約束、xsim Testbench） |
+| [組員 2] | [學號] | PS 核心驅動層與系統整合（B5 `parking_drv.ko`、USB 網卡/DMA 協調、SD 部署） |
+| [組員 3] | [學號] | PS 應用與雲端層（B6 `edge_app.c`、`sw_baseline.c`、`golden_model.py`、B7 Apps Script） |
 
-### 3.2 效能與介面需求 (PR / IR / CR)
+### 1.2 PS / PL 軟硬體分層總圖
 
-* **效能目標**：PL 單幀定位 `≤ 15 ms`、現場端到端辨識放行 `≤ 0.5 s`、Google 試算表寫入 `≤ 2 s`、遠端 `F1=OPEN` 開閘響應 `≤ 3 s`、標準測試圖集定位與整牌辨識率 `≥ 90%`（水平傾角 ±30° 內）。
-* **硬體介面**：AXI4-Lite Slave（`0x43C0_0000` / `M_AXI_GP0`）、AXI4-Full Master（`S_AXI_HP0` Burst-16）、`IRQ_F2P[0]`（SPI `#61`）、`/dev/parking_io`。
-* **網路與雲端**：USB 網卡（`eth1` / `wlan0`，備援板載 `eth0`），搭配 Google Sheets + Apps Script Web App（測試期 `curl` 使用 `-L -k` 處理轉址與憑證）。
-* **系統限制**：Zynq-7020 Slice LUTs / BRAM 使用率 `≤ 80%`；防砸安全控制完全獨立於網路與作業系統。
+下圖依 **軟體堆疊（PS）↔ 匯流排／Hard IP 交界 ↔ 硬體電路（PL Soft IP / 實體介面）** 分層繪製：
 
----
+```mermaid
+flowchart TB
+    subgraph CLOUD["外部雲端與實體環境"]
+        GS["B7 Google Sheets + Apps Script<br/>(doPost 寫入 / doGet 讀取 F1 控制格)"]
+        SW_HW["入口地感 SW7 (J20) / 防砸 SW6 (H20)<br/>3.3V LVCMOS33"]
+        LED_HW["閘門輸出 LED0 (M15)<br/>3.3V LVCMOS33"]
+        SD_CARD["SD 卡 (FAT32)<br/>測試影像 / BOOT.BIN / image.ub / SQLite"]
+    end
 
-## 4. Analysis / Breakdown（系統功能拆解：B1～B7）
-### 4.1
-| 編號 | 所屬層級 | 模組名稱 | 主要輸入 (Inputs) | 主要輸出 (Outputs) | 核心職責 |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **B1** | PL（RTL） | `sensor_gate_ctrl` | `sws_8bits`, `accel_done_pulse`, `gate_open_cmd`, `irq_clr` | `irq_out`, `irq_cause[1:0]`, `gate_actual_open`, `leds_8bits` | 2-FF 同步、雙來源中斷鎖存/清除、防砸 OR 互鎖 |
-| **B2** | PL（Wrapper） | `parking_ip_S00_AXI` | AXI4-Lite Bus (`M_AXI_GP0`)、B1/B3/B4 狀態 | 控制脈衝、參數暫存器、中斷清除線 | 暫存器解碼（`0x00`～`0x24`） |
-| **B3** | PL（Wrapper） | `axi_master_reader` | AXI4-Full Bus (`S_AXI_HP0`), `start`, `base_addr`, `total_beats` | `pix_valid`, `pix_data`, `frame_done`, `mem_rd_cnt`, `mem_wr_cnt` | Burst-16 讀 DDR3 並統計 `memory #access` |
-| **B4** | PL（RTL） | `plate_roi_accel` | `rgb_in[23:0]`, `pix_valid`, `img_w/h`, `frame_done_in` | `roi_xmin/xmax/ymin/ymax`, `accel_busy`, `accel_done_pulse` | RGB2Gray → 2-Line Buffer → Sobel `\|Gx\|` → 列投影 ROI |
-| **B5** | PS（Kernel） | `parking_drv.ko` | `/dev/parking_io` 呼叫、`IRQ #61` | `wait_queue` 喚醒、`parking_evt` 結構 | `ioremap`、動態映射 SPI `#61`、ISR 與阻塞讀寫 |
-| **B6** | PS（User） | `edge_app.c` | `/dev/parking_io`、DDR3 影像、試算表回應 | 開閘指令、JSON POST、2 秒 GET 輪詢 | 雙執行緒處理 OCR/開閘與遠端輪詢 |
-| **B7** | Cloud | Google Sheets + Apps Script | JSON POST / HTTP GET | 試算表紀錄、`{"remote_gate_cmd":"OPEN"\|"CLOSE"}` | 紀錄寫入（`doPost`）與 `F1` 讀後重置（`doGet`） |
+    subgraph PS_SW["PS 軟體端 (ARM Cortex-A9 / PetaLinux 2018.3 / Kernel 4.14)"]
+        direction TB
+        subgraph PS_APP["1. 應用流程層 (User Space)"]
+            APP["B6 edge_app.c<br/>自訂主流程 FSM + 多執行緒<br/>(OCR 模板比對 / 開閘計時 / 輪詢)"]
+            SW_BASE["sw_baseline.c (對照組)<br/>純 ARM 軟體灰階/Sobel/投影<br/>(正確性與效能比較基準)"]
+        end
+        subgraph PS_SVC["2. 服務與檔案系統層"]
+            NET_SVC["HTTPS JSON 用戶端 (curl)<br/>+ SQLite 離線續傳佇列"]
+            VFS["Linux VFS 檔案系統<br/>(Page Cache：Cold Read / Warm Cache)"]
+        end
+        subgraph PS_DRV["3. Linux 核心驅動層 (Kernel Space)"]
+            USB_DRV["USB Host Driver + USB NIC 驅動<br/>(asix / ax88179_178a / r8152)"]
+            ETH_DRV["Ethernet Driver (eth0 備援)"]
+            P_DRV["B5 parking_drv.ko (/dev/parking_io)<br/>含 IP 控制、IRQ #61 ISR 與 LED/SW GPIO"]
+        end
+    end
 
+    subgraph PS_HW["Zynq-7020 PS 硬體周邊與匯流排交界 (Hard IP)"]
+        DDR_CTRL["DDR3 Controller (AXI_S)<br/>影像緩衝區 (0x1000_0000)"]
+        USB_HIP["USB Host Controller<br/>(Zynq Hard IP)"]
+        ETH_HIP["Ethernet MAC Controller<br/>(Zynq Hard IP)"]
+    end
 
-### 4.2 訊號與物理資料對照表
+    subgraph PL_HW["PL 硬體端 (FPGA Soft IP：parking_ip_v1_0)"]
+        direction TB
+        B1["B1 sensor_gate_ctrl<br/>LED + SW GPIO AXI<br/>2-FF 同步 / IRQ 鎖存 / 硬體防砸互鎖"]
+        B2["B2 parking_ip_S00_AXI<br/>AXI-S (AXI4-Lite Slave)<br/>0x43C0_0000 暫存器映射"]
+        B3["B3 axi_master_reader<br/>AXI-M (AXI4-Full Master)<br/>Burst-16 / 64B + #access 計數"]
+        B4["B4 plate_roi_accel<br/>車牌 ROI 定位加速器<br/>RGB2Gray -> Sobel |Gx| -> 投影框選"]
+    end
 
-![Zynq-7020 智慧停車場系統架構方塊圖](https://github.com/C111112102/F115112106-SOC_Final/blob/main/image/Gemini_Generated_Image_ef916069ae267baa.jpeg)
+    APP --> NET_SVC
+    APP --> VFS
+    APP --> P_DRV
+    SW_BASE --> VFS
 
-| 連線路徑 | 圖上標示 | 電氣 / 資料型態 | 實際物理資料與單位說明 |
+    NET_SVC --> USB_DRV
+    NET_SVC -.備援.-> ETH_DRV
+    VFS <--> SD_CARD
+
+    USB_DRV <--> USB_HIP
+    ETH_DRV <--> ETH_HIP
+    USB_HIP -- "HTTPS POST/GET" --> GS
+    ETH_HIP -. "HTTPS 備援" .-> GS
+
+    P_DRV <-- "M_AXI_GP0 (AXI4-Lite)" --> B2
+    B1 -- "IRQ_F2P[0] (SPI #61)" --> P_DRV
+
+    SW_HW --> B1
+    B1 --> LED_HW
+    B2 <--> B1
+    B2 <--> B3
+    B2 <--> B4
+    B3 <-- "S_AXI_HP0 (AXI4-Full Burst-16)" --> DDR_CTRL
+    B3 -- "RGB888 像素串流" --> B4
+    B4 -- "done_irq 單拍脈衝" --> B1
+```
+
+> **精準硬體歸屬註記**：為清晰對應「軟體堆疊 vs. 實體硬體」分層，本架構將 `USB Host`、`Ethernet MAC` 與 `DDR3 Controller` 獨立標示於 **PS Hard IP 區**。嚴格依 Zynq-7020 矽晶片架構，這三者屬於 **PS 端內建固定硬體周邊（Hard IP）**，並不佔用 PL 邏輯資源（LUT / FF / BRAM）；除非額外透過 EMIO 腳位繞經 PL。真正燒錄於 FPGA 的自訂 Soft IP 為 `parking_ip_v1_0`（B1～B4）。
+
+### 1.3 教學示範分層 vs. 本專案模組映射表
+
+| 分層位置 | 白板示範概念 | 本專案對應模組 | 職責與介面差異說明 |
 | :--- | :--- | :--- | :--- |
-| **`SW7 / SW6` → `B1`** | `3.3V 數位電位` | 外部 `LVCMOS33` 直流電位（非同步輸入） | **車輛存在狀態（布林邏輯）**：`0 V`（邏輯 `0`）＝無車／閘下淨空；`3.3 V`（邏輯 `1`）＝`SW7`（`J20`）入口壓線進場 或 `SW6`（`H20`）閘下有車遮擋。*(正式停車場現場需透過光耦合將地感／紅外線 12V/24V 乾接點轉為 3.3V)* |
-| **`B1` → `LED0 閘門`** | `3.3V 驅動輸出` | 外部 `LVCMOS33` 直流驅動輸出 | **柵欄機致動狀態**：`0 V`（`LED0` 熄滅）＝落閘；`3.3 V`（`LED0` `M15` 點亮）＝開閘。硬體直接以 `gate_open_cmd \| sw6_crush` 驅動。*(現場實接須經繼電器切換馬達電源)* |
-| **`B1` → `B5`** | `IRQ #61 (高位準鎖存)` | 晶片內部 1-bit 事件訊號線（`IRQ_F2P[0]`） | **「有事件發生」的中斷通知**：本身不帶數值，從 `0 → 1` 拉高後保持鎖存，通知 ARM CPU 立刻停下手邊工作；需由 ISR 寫 `0x08[0]=1` 才拉回 `0` |
-| **`B4` → `B1`** | `done_irq 單拍脈衝` | FPGA 內部 1-bit 同步脈衝（寬度 1 個 `clk`，100 MHz 下為 `10 ns`） | **單幀運算完成事件**：代表整張影像已掃完且 ROI 座標已穩定鎖存，可觸發 `B1` 拉高 `IRQ #61` |
-| **`B2` ↔ `B1`** | `ctrl/clr 脈衝` / `status 位元` | FPGA 內部 1-bit 同步邏輯位元 | **控制命令與狀態旗標**：`start_accel` 與 `irq_clr` 為單拍觸發脈衝；`gate_open_cmd` 為持續位準；回傳之 `irq_cause[1:0]` 區分是「進場」還是「算完」 |
-| **`B2` ↔ `B3`** | `位址/計數 (32-bit)` | FPGA 內部 32-bit 無號整數匯流排 | **記憶體位置與存取次數**：`img_base` 為 DDR3 實體起始位址（如 `0x10000000`）；`img_meta` 為影像寬高（像素數）；`mem_rd_cnt` / `mem_wr_cnt` 為實際匯流排讀寫拍數（單位：Beats，用於 PPA `#access` 分析） |
-| **`DDR3` ↔ `B3`** | `S_AXI_HP0 (Burst-16 / 64B)` | DDR3 SDRAM 電容位元 ↔ 晶片內部 32-bit AXI4-Full 匯流排 | **原始影像記憶體區塊**：每筆 Burst 連續搬運 `16 × 4 Bytes = 64 Bytes`；每個 32-bit Word 裝 1 顆像素（`0x00RRGGBB`），整張 `640 × 480` 共 `307,200` Words（約 `1.17 MB`） |
-| **`B3` → `B4`** | `RGB888 像素 (0–255)` | 24-bit 同步平行串流（搭 `pix_valid` / `frame_done`） | **光的紅／綠／藍亮度取樣值**：由左至右、由上至下逐拍輸入（`R=[23:16]`, `G=[15:8]`, `B=[7:0]`，範圍 `0` 最暗～`255` 最亮），進入 `B4` 後再轉為灰階亮度與垂直邊緣梯度 `\|Gx\|` |
-| **`B4` → `B2`** | `ROI 16-bit 座標` | 4 組 16-bit 無號整數（打包進 `0x10`、`0x14`） | **影像平面空間位置（單位：Pixel）**：以左上角 `(0, 0)` 為原點，`X_min/X_max`（`0～639`）與 `Y_min/Y_max`（`0～479`）界定車牌矩形邊界框 |
-| **`B2` ↔ `B5`** | `M_AXI_GP0 (32-bit 讀寫)` | 晶片內部 AXI4-Lite 匯流排（基底位址 `0x43C0_0000`） | **控制與狀態暫存器數值**：CPU 以 32-bit 字組讀寫暫存器（`0x00`～`0x24`），包含控制開關、中斷清除、車牌座標、影像位址與記憶體存取次數 |
-| **`B5` ↔ `B6`** | `/dev/parking_io (struct)` | RAM 內的二進位結構體（非實體電線，經 `copy_to/from_user` 傳遞） | **事件與命令資料包**：`parking_evt`（20 Bytes：狀態、ROI、讀寫計數）與 `parking_cmd`（12 Bytes：控制位元、DDR 位址、寬高） |
-| **`B6` ↔ `B7`** | `HTTPS POST` / `GET` | UTF-8 JSON 純文字封包 → TLS/TCP/IP → USB 網卡電訊號／無線電波 | **業務紀錄與遠端指令**：`POST` 上傳車牌字串、通行狀態、系統辨識耗時（單位：`ms`）；`GET` 回傳雲端 `F1` 儲存格的開關閘控制字串（`"OPEN"` / `"CLOSE"`） |
+| **PS — 應用層** | `app 流程`（`FSM 自己`、`CRC32 對照組`） | `B6 edge_app.c` + `sw_baseline.c` | 自訂停車場事件狀態機，並以純 ARM C 實作相同灰階／Sobel／投影演算法作為效能與正確性對照組 |
+| **PS — 服務／FS** | `Samba`（`eth driver`、`file sys`） | `HTTPS JSON (curl)` + `SQLite` + `Linux VFS` | 以雲端試算表取代區網 Samba 共享，並以本地 SQLite 與 SD 卡檔案系統達成斷網續傳與測試圖讀取 |
+| **PS — USB 驅動** | `USB host drv`（`host driver`） | Linux `USB Host` + USB 網卡驅動 | 支援 USB 轉 RJ45 有線網卡（建議 `asix`/`ax88179_178a`/`r8152` 晶片）供對外連線；板載 `eth0` 作備援 |
+| **PS — IP 驅動** | `CRC32 driver (Linux)` | `B5 parking_drv.ko`（`/dev/parking_io`） | 透過 `ioremap(0x43C00000)` 映射暫存器、綁定 `IRQ #61` 與 `wait_queue` 喚醒上層 |
+| **PS — GPIO 驅動** | `LED + SW GPIO drv.` | 整合於 `B5 parking_drv.ko`（承接 HW4 `blink.ko`） | 透過暫存器 `0x00`／`0x04` 讀取地感／防砸開關與下達開關閘指令 |
+| **PL — Soft IP** | `CRC32 (soft IP)`（`AXI-S` + `AXI-M`） | `parking_ip_v1_0`（`B2` `AXI-S` + `B3` `AXI-M` + `B4`） | `AXI-S` 接收 CPU 設定與回報 ROI／計數；`AXI-M` 主動透過 `S_AXI_HP0` Burst 讀取 DDR3 影像 |
+| **PL — GPIO IP** | `LED + SW GPIO AXI` | `B1 sensor_gate_ctrl`（內嵌於 `parking_ip_v1_0`） | 加上 2-FF 同步、單次上升緣中斷鎖存與硬體防砸互鎖（`gate_open_cmd \| sw6_crush`） |
+| **硬體 — DDR/外設** | `DDR controller (AXI_S)` / `USB host` / `ethernet (Zynq hard IP)` | Zynq PS `DDR3 Controller`、`USB Host`、`GEM (eth0)` | PS 內建硬體控制器；DDR3 保留 `0x1000_0000` 區段作為影像緩衝區供 `AXI-M` 讀取 |
 
 ---
 
-## 5. Design（暫存器映射表、FSM 與 AoV 流程）
+## 2. 工程需求規格書 (Specifications)
 
-### 5.1 統一暫存器映射表（Base: `0x43C0_0000`, `C_S00_AXI_ADDR_WIDTH = 6`）
+為確保專題在兩週內如期完成並保有工業級設計視野，需求切分為 **Phase 1（本期末 MVP 必達範圍）** 與 **Phase 2（後續擴充／限制說明）**。
+
+### 2.1 功能需求 (Functional Requirements, FR)
+
+| 編號 | 名稱 | Phase 1（本期末 MVP 必達） | Phase 2（後續擴充） | 主要負責層 |
+| :--- | :--- | :--- | :--- | :--- |
+| **FR-01** | 進場感測與單次中斷 | 以 `SW7` 模擬入口地感；經 2-FF 同步與上升緣偵測後拉高 `IRQ #61`，車輛持續停在線上僅觸發 **1 次** | 實體地感線圈／紅外線經光耦合 12V/24V 轉 3.3V，支援雙向 IN / OUT | PL (B1) + PS (B5) |
+| **FR-02** | 車牌影像加速定位 | PL 端 `AXI-M` 主動讀取 SD 卡載入 DDR3 之 `640×480` 測試圖，單次管線完成灰階、Sobel `\|Gx\|` 與投影框選輸出 ROI | 接 UVC / MIPI-CSI 攝影機即時取像，支援多車與複雜夜間逆光背景 | PL (B3, B4) |
+| **FR-03** | 車牌字元辨識 (OCR) | PS 端依 PL 回傳之 ROI 座標裁切小圖，採二值化模板比對輸出標準車牌字串（如 `ABC-1234`） | 輕量 CNN / CRNN 邊緣推論並輸出字元信心度 | PS (B6) |
+| **FR-04** | 閘門開關與硬體防砸互鎖 | `LED0` 模擬柵欄機；硬體直接執行 `gate_actual_open = gate_open_cmd \| sw6_crush`，當 `SW6=1` 時軟體或 Linux 當機皆強制維持開閘 | 經繼電器模組驅動實體柵欄馬達 | PL (B1) + PS (B5, B6) |
+| **FR-05** | 雲端同步與斷線續傳 | 先寫入本地 SQLite（`synced=0`），再由背景執行緒透過 USB 網卡 HTTPS POST 至 Google Sheets，收到成功回應才改為 `synced=1` | 支援 MQTTS、≥10,000 筆快取與辨識快照影像上傳 | PS (B6) + Cloud (B7) |
+| **FR-06** | 遠端監控與手動開閘 | Google Sheets（或備援 Flask 單頁）顯示紀錄與剩餘車位；`F1` 控制格設為 `OPEN` 後 Zynq 輪詢讀回並自動重置為 `CLOSE` | 多出入口管理儀表板、權限登入與黑名單告警 | PS (B6) + Cloud (B7) |
+
+### 2.2 效能需求 (Performance Requirements, PR)
+
+| 編號 | 指標 | 目標規格 | 驗證方式 |
+| :--- | :--- | :--- | :--- |
+| **PR-01** | PL 單幀 ROI 定位耗時（`640×480`） | **≤ 15 ms**（100 MHz 時脈下理論 307,200 拍約 3.07 ms，不含匯流排等待） | 硬體時間戳／`clock_gettime` 對照 `sw_baseline.c` |
+| **PR-02** | 端到端本地處理至開閘延遲 | **≤ 0.5 s**（SW7 觸發 → PL 定位 → OCR → LED0 點亮） | 板端程式計時紀錄 |
+| **PR-03** | 雲端同步上傳延遲 | **≤ 2 s**（網路正常狀況） | POST 發送至收到 HTTP 200 計時 |
+| **PR-04** | 遠端開閘響應延遲 | **≤ 3 s**（配合 2 秒輪詢週期） | 修改雲端 `F1` 為 `OPEN` 至 LED0 亮起計時 |
+| **PR-05** | 定位與辨識準確率（標準測試集） | 車牌定位率 **≥ 95%**、整牌辨識率 **≥ 90%**（ROI 座標誤差 ≤ 2 px） | `golden_model.py` + `tb_parking_ip.v` + 測試圖集 |
+
+### 2.3 介面與資安需求 (IR / SR)
+
+| 介面類別 | 規格與位址／路徑 | 用途 |
+| :--- | :--- | :--- |
+| **AXI4-Lite Slave (`AXI-S`)** | `M_AXI_GP0`，基底 `0x43C0_0000`（`ADDR_WIDTH=6`，`0x00`～`0x28`） | CPU 讀寫控制命令、感測狀態、中斷清除、ROI 座標、門檻與計數器 |
+| **AXI4-Full Master (`AXI-M`)** | `S_AXI_HP0` 連接 `DDR3 Controller`，32-bit 資料寬度、Burst-16（64B） | PL 主動搬運 DDR3 影像像素（`0x1000_0000` 起始）並統計 `#access` |
+| **硬體中斷** | `IRQ_F2P[0]` → GIC `SPI ID #61`（上升緣觸發） | SW7 進場或 B4 運算完成時通知 PS 核心 ISR |
+| **Linux 裝置節點** | `/dev/parking_io`（`parking_drv.ko`，權限 `0666`） | 隔離 Kernel/User Space，提供 `open` / `read`（阻塞等待）/ `write` |
+| **外部網路與雲端** | USB 網卡（`eth1` / `wlan0`，備援 `eth0`）+ HTTPS JSON（UTF-8） | `POST` 上傳紀錄、`GET` 查詢 `F1` 開閘指令（Google Apps Script Webhook） |
+| **控制安全 (SR-01)** | 本地安全不依賴網路 | 斷網或伺服器異常時現場辨識與 B1 防砸互鎖仍獨立正常運作；TLS 1.2+ 憑證驗證與稽核日誌列 Phase 2 |
+
+### 2.4 驗證腳本與限制 (VR / CR)
+
+* **VR-01 自動化驗證規劃**：
+  * **演算法與 RTL 層**：`app/golden_model.py` 匯出標準 `.hex` 像素與 ROI 答案 → `tb/tb_parking_ip.v` 自動驗證去彈跳、防砸互鎖、ROI 誤差與 `mem_rd_cnt`。
+  * **Linux 與系統層**：測試腳本驗證 `/dev/parking_io` 讀寫與 `/proc/interrupts` 計數、拔網路線觸發 2 次進場後復線補傳、遠端開閘復位與 Cold Read / Warm Cache 基準量測。
+* **CR-01 硬體資源限制**：Zynq-7020 PL 端 Slice LUTs（53,200）與 BRAM Tile（140）使用率皆需 **≤ 80%**。
+* **CR-02 影像與腳位確認限制**：
+  * 影像固定為 4-Byte 對齊 RGB（`0x00RRGGBB`），`640×480` 單幀共 `1,228,800 Bytes`；測試車牌水平傾角建議 ≤ ±30°。
+  * **腳位核對提醒**：筆記本曾紀錄兩組板卡腳位（早期 ZedBoard `T22~U14 / F22~M15`，與後續修正高科大開發板 `LED0=M15`、`SW6=H20`、`SW7=J20`），本報告採後者（`LVCMOS33`），合成前須與實體板卡電路圖再次確認。
+
+---
+
+## 3. 系統分層拆解與「A 方塊」規格卡 (Analysis / Breakdown)
+
+> **工程規範說明**：本節僅負責「功能切分與方塊介面規格」，運算量、Memory `#access` 與 PPA 效能評估統一置於 **第 7 節**（設計後分析）。
+
+### 3.1 迭代式設計紀錄 (Spec → Breakdown v1 → Design → Breakdown v2)
+
+* **Breakdown v1**：僅切分基礎影像定位與 GPIO 中斷，未將「資料搬移」與「暫存器控制」分離，也未訂定門檻參數暫存器。
+* **Design 回溯修正（定稿為 v2）**：
+  1. **控制面／資料面解耦**：拆分出 `B2`（AXI-S Slave）與 `B3`（AXI-M Master），避免高頻 Burst 搬運阻塞控制讀寫，並獨立統計 `mem_rd_cnt`。
+  2. **硬體安全隔離**：將 `B1` 防砸邏輯獨立於 Linux 與影像管線之外，確保系統當機仍可保開。
+  3. **擴充位址寬度與門檻暫存器**：`C_S00_AXI_ADDR_WIDTH` 由 `4` 擴增為 `6`，ROI 拆為 `0x10`/`0x14` 避免 `640×480` 座標 8-bit 溢位，並補齊 `0x28 REG_THRESH` 對應 `B4` 參數設定。
+  4. **加入純軟體對照組與檔案系統快取考量**：新增 `sw_baseline.c`（對照組）以及 Cold Read / Warm Cache 量測規範。
+
+### 3.2 各層「A 方塊」規格卡（External Interface vs. Internal Spec）
+
+#### 【PL 硬體層】`parking_ip_v1_0`（Soft IP）
+
+**B1 — `sensor_gate_ctrl`（感測去彈跳、中斷鎖存與硬體防砸互鎖 / LED+SW GPIO AXI）**
+```text
+┌─────────────────── 外部介面 ───────────────────┐
+│ inputs : clk, rst_n, sws_8bits[7:0],           │
+│          accel_done_pulse, gate_open_cmd,      │
+│          irq_clr                               │
+│ outputs: irq_out (IRQ_F2P[0]), irq_cause[1:0], │
+│          gate_actual_open, leds_8bits[7:0]     │
+├─────────────────── 內部規格 ───────────────────┤
+│ param  : DEBOUNCE_CYC (實測板端可調),          │
+│          SW7=入口地感(bit7), SW6=防砸(bit6)    │
+│ method : 1) 2-FF 同步消除亞穩態 + 上升緣偵測   │
+│          2) 雙來源中斷鎖存(寫 0x08 清除；新    │
+│             事件優先於清除)                    │
+│          3) 硬體組合互鎖：open | sw6_crush     │
+└────────────────────────────────────────────────┘
+```
+
+**B2 — `parking_ip_S00_AXI`（AXI-S：AXI4-Lite Slave Wrapper）**
+```text
+┌─────────────────── 外部介面 ───────────────────┐
+│ inputs : S_AXI_ACLK, S_AXI_ARESETN, AW/W/AR    │
+│          通道、B1/B3/B4 狀態與計數/ROI 回報    │
+│ outputs: S_AXI_B/R 通道、start_accel_pulse,    │
+│          irq_clr_pulse, gate_open_cmd,         │
+│          img_base, img_meta, thresh_cfg        │
+├─────────────────── 內部規格 ───────────────────┤
+│ param  : C_S00_AXI_DATA_WIDTH = 32,            │
+│          C_S00_AXI_ADDR_WIDTH = 6 (0x00~0x3F), │
+│          Base Addr = 0x43C0_0000               │
+│ method : 以 awaddr[5:2] / araddr[5:2] 解碼     │
+│          0x00~0x28 共 11 個暫存器；start 與    │
+│          irq_clr 實作為單拍自清除脈衝          │
+└────────────────────────────────────────────────┘
+```
+
+**B3 — `axi_master_reader`（AXI-M：AXI4-Full Master DMA Wrapper）**
+```text
+┌─────────────────── 外部介面 ───────────────────┐
+│ inputs : clk, rst_n, start, base_addr[31:0],   │
+│          total_beats[31:0], pix_ready,         │
+│          M_AXI_ARREADY, M_AXI_RDATA[31:0],     │
+│          M_AXI_RLAST, M_AXI_RVALID             │
+│ outputs: M_AXI_ARADDR/LEN/SIZE/BURST/ARVALID,  │
+│          M_AXI_RREADY, pix_valid, pix_data,    │
+│          frame_done, mem_rd_cnt, mem_wr_cnt    │
+├─────────────────── 內部規格 ───────────────────┤
+│ param  : BURST_LEN = 16 (ARLEN = 15),          │
+│          ARSIZE = 3'b010 (4B/beat, 64B/burst), │
+│          ARBURST = 2'b01 (INCR)                │
+│ method : Master FSM (IDLE->SEND_AR->WAIT_R->   │
+│          DONE)；每筆 RVALID&&RREADY 累加       │
+│          mem_rd_cnt；純讀串流 mem_wr_cnt = 0； │
+│          不跨越 4KB 邊界，並保留錯誤狀態防卡死 │
+└────────────────────────────────────────────────┘
+```
+
+**B4 — `plate_roi_accel`（車牌 ROI 定位核心加速器）**
+```text
+┌─────────────────── 外部介面 ───────────────────┐
+│ inputs : clk, rst_n, start, img_w[15:0],       │
+│          img_h[15:0], pix_valid, rgb_in[23:0], │
+│          frame_done_in, edge_th[7:0],          │
+│          row_th[15:0]                          │
+│ outputs: accel_busy, accel_done_pulse,         │
+│          roi_xmin/xmax/ymin/ymax [15:0]        │
+├─────────────────── 內部規格 ───────────────────┤
+│ param  : EDGE_TH (預設 80，可由 0x28 調整),    │
+│          ROW_TH (預設 25，可由 0x28 調整),     │
+│          Max Width = 1280 (預設 640×480)       │
+│ method : 單次管線掃描 (Single-pass Streaming)：│
+│          1) 定點灰階：(R*77+G*150+B*29)>>8     │
+│          2) 2 條 BRAM Line Buffer + 3×3 Sobel   │
+│             垂直梯度 |Gx| 與二值化             │
+│          3) 逐列統計邊緣點數，>=ROW_TH 則更新  │
+│             X/Y min/max，整幀結束鎖存並發脈衝  │
+└────────────────────────────────────────────────┘
+```
+
+#### 【PS 核心驅動層】Kernel Space
+
+**B5 — `parking_drv.ko`（字元裝置驅動：IP 控制 + IRQ + GPIO）**
+```text
+┌─────────────────── 外部介面 ───────────────────┐
+│ inputs : IRQ_F2P[0] (SPI #61)、User Space      │
+│          write(parking_cmd)、AXI 0x04~0x24     │
+│ outputs: /dev/parking_io、read(parking_evt)、  │
+│          AXI 0x00/0x08/0x18/0x1C/0x28 寫入     │
+├─────────────────── 內部規格 ───────────────────┤
+│ param  : BASE_ADDR = 0x43C0_0000,              │
+│          MAP_SIZE = 0x1000, mode = 0666,       │
+│          DMA_BUF_PHYS = 0x1000_0000 (連續緩衝) │
+│ method : 1) ioremap + of_irq 動態映射 SPI #61  │
+│             (失敗則退回輪詢除錯模式)           │
+│          2) ISR 寫 0x08 清中斷並喚醒 wait_queue│
+│          3) read() 阻塞回傳 evt；write() 寫入  │
+│             暫存器；預留 cache sync/coherent   │
+└────────────────────────────────────────────────┘
+```
+
+**網路與 USB 驅動子層（Kernel 內建 / 模組）**
+```text
+┌─────────────────── 外部介面 ───────────────────┐
+│ inputs : USB 網卡 / 板載 RJ45 實體封包         │
+│ outputs: eth1 / wlan0 / eth0 Linux 網路介面    │
+├─────────────────── 內部規格 ───────────────────┤
+│ param  : 晶片驅動 (asix / ax88179_178a /       │
+│          r8152)；優先選用免編譯有線 USB NIC    │
+│ method : 透過 Zynq PS USB Host / GEM Hard IP   │
+│          提供 TCP/IP 連網能力給 curl 與遠端端  │
+└────────────────────────────────────────────────┘
+```
+
+#### 【PS 應用與雲端層】User Space + Cloud
+
+**B6 — `edge_app.c`（邊緣主控流程 + 多執行緒 + 離線快取）**
+```text
+┌─────────────────── 外部介面 ───────────────────┐
+│ inputs : /dev/parking_io (evt)、SD 測試影像、  │
+│          雲端 GET {"remote_gate_cmd"}          │
+│ outputs: /dev/parking_io (cmd)、本地 SQLite、  │
+│          HTTPS POST JSON (plate/status/ms)     │
+├─────────────────── 內部規格 ───────────────────┤
+│ param  : IMG_W=640, IMG_H=480,                 │
+│          GATE_OPEN_SEC=3, POLL_INTERVAL_SEC=2, │
+│          GAS_URL (Apps Script Webhook)         │
+│ method : 三執行緒解耦 (Mutex 保護 dev_fd)：    │
+│          T1：自訂 FSM (等IRQ->啟PL->OCR->寫DB  │
+│              ->開閘3秒->關閘)                  │
+│          T2：背景掃描 SQLite synced=0 自動補傳 │
+│          T3：每 2s 輪詢雲端 F1 控制格遠端開閘  │
+└────────────────────────────────────────────────┘
+```
+
+**對照組 — `sw_baseline.c`（純 ARM 軟體基準）**
+```text
+┌─────────────────── 外部介面 ───────────────────┐
+│ inputs : SD 測試影像檔 (320×240 / 640×480 /    │
+│          1280×720)、drop_caches 模式旗標       │
+│ outputs: roi_xmin/xmax/ymin/ymax、             │
+│          CalcTime / TotalTime / CPU% 峰值      │
+├─────────────────── 內部規格 ───────────────────┤
+│ param  : 與 B4 完全一致之定點權重與 EDGE_TH /  │
+│          ROW_TH 門檻                           │
+│ method : 純 CPU 迴圈執行 RGB2Gray、Sobel |Gx|  │
+│          與逐列投影；使用 CLOCK_MONOTONIC 量測 │
+│          純運算與含 I/O 總時間，作為加速比基準 │
+└────────────────────────────────────────────────┘
+```
+
+**B7 — Google Sheets + Apps Script（免架站雲端後端）**
+```text
+┌─────────────────── 外部介面 ───────────────────┐
+│ inputs : HTTPS POST JSON、瀏覽器檢視與修改 F1  │
+│ outputs: HTTPS JSON 回應 (result /             │
+│          remote_gate_cmd)、試算表紀錄列 A:D    │
+├─────────────────── 內部規格 ───────────────────┤
+│ param  : 欄位 A1=時間戳記 B1=車牌 C1=狀態      │
+│          D1=辨識耗時(ms)；F1=OPEN/CLOSE 控制格 │
+│ method : doPost(e) appendRow 新增紀錄；        │
+│          doGet(e) 讀取 F1，若為 OPEN 立即重置  │
+│          回 CLOSE 避免重複觸發開閘             │
+└────────────────────────────────────────────────┘
+```
+
+### 3.3 訊號與物理資料對照表（電氣型態 vs. 物理意義）
+
+| 連線路徑 | 介面／型態 | 實際物理資料與單位說明 |
+| :--- | :--- | :--- |
+| **`SW7 / SW6` → `B1`** | `LVCMOS33` 3.3V 非同步電位 | 車輛存在布林狀態：`0 V`＝無車／淨空；`3.3 V`＝`SW7(J20)` 壓線或 `SW6(H20)` 遮擋 |
+| **`B1` → `LED0`** | `LVCMOS33` 3.3V 驅動輸出 | 柵欄致動狀態：`0 V`＝落閘；`3.3 V`＝開閘（`gate_open_cmd \| sw6_crush`） |
+| **`B1` → `B5`** | `IRQ_F2P[0]`（1-bit 高位準鎖存） | 事件通知訊號（不帶數值），觸發 ARM 停下手邊工作；ISR 寫 `0x08[0]=1` 拉回 `0` |
+| **`B4` → `B1`** | 1-bit 同步單拍脈衝（100 MHz 下 `10 ns`） | 單幀影像定位完成且 ROI 座標已穩定鎖存 |
+| **`DDR3` ↔ `B3`** | 32-bit `S_AXI_HP0` Burst-16（64B） | 原始影像區塊：1 Word = 1 像素（`0x00RRGGBB`），`640×480` 共 `307,200` Words |
+| **`B3` → `B4`** | 24-bit `RGB888` 同步串流 | 紅／綠／藍亮度取樣值（`0` 最暗～`255` 最亮），搭 `pix_valid` / `frame_done` |
+| **`B4` → `B2`** | 4×16-bit 無號整數 | 影像像素平面座標（`X`: 0～639，`Y`: 0～479，左上角為原點） |
+| **`B2` ↔ `B5`** | 32-bit `M_AXI_GP0`（`0x43C0_0000`） | 控制位元、狀態旗標、ROI、DDR 基底位址、門檻與 `#access` 讀寫計數 |
+| **`B5` ↔ `B6`** | RAM 內 C `struct`（`copy_to/from_user`） | `parking_evt`（20 Bytes）與 `parking_cmd`（16 Bytes） |
+| **`B6` ↔ `B7`** | UTF-8 JSON over HTTPS | 業務紀錄字串、耗時（`ms`）與遠端開關閘命令（`"OPEN"` / `"CLOSE"`） |
+
+---
+
+## 4. 詳細設計：暫存器、FSM、流程圖與 API 契約 (Design)
+
+### 4.1 統一暫存器映射表（`C_S00_AXI_ADDR_WIDTH = 6`，基底 `0x43C0_0000`）
 
 | Offset | 名稱 | R/W | 欄位定義與用途說明 |
-| :--- | :--- | :---: | :--- |
-| **`0x00`** | `REG_CTRL` | R/W | `bit[0]`：`start_accel`（單拍啟動脈衝）；`bit[1]`：`gate_open_cmd`（`1`=開閘、`0`=關閘） |
-| **`0x04`** | `REG_SENSOR_SW` | R | `bit[7:0]`：`sws_8bits`（`bit7`=`SW7` 入口地感；`bit6`=`SW6` 防砸感測） |
-| **`0x08`** | `REG_IRQ_CLR` | W | `bit[0]`：寫 `1` 產生單拍脈衝清除 `irq_out` 與 `irq_cause` |
+| :--- | :--- | :--- | :--- |
+| **`0x00`** | `REG_CTRL` | R/W | `bit[0]`：`start_accel`（單拍脈衝啟動 B3/B4）；`bit[1]`：`gate_open_cmd`（1=開閘、0=關閘） |
+| **`0x04`** | `REG_SENSOR_SW` | R | `bit[7:0]`：`sws_8bits`（`bit[7]`=SW7 入口地感，`bit[6]`=SW6 閘下防砸） |
+| **`0x08`** | `REG_IRQ_CLR` | W | `bit[0]`：寫 `1` 產生單拍清除脈衝，降回 `irq_out` 與 `irq_cause` |
 | **`0x0C`** | `REG_STATUS` | R | `bit[0]`：`irq_sw7`；`bit[1]`：`irq_done`；`bit[2]`：`accel_busy`；`bit[3]`：`gate_actual_open` |
-| **`0x10`** | `REG_ROI_X` | R | `[15:0]`：`X_min`；`[31:16]`：`X_max` |
-| **`0x14`** | `REG_ROI_Y` | R | `[15:0]`：`Y_min`；`[31:16]`：`Y_max` |
-| **`0x18`** | `REG_IMG_BASE` | R/W | DDR3 原始影像起始實體位址（供 B3 Master 主動讀取） |
+| **`0x10`** | `REG_ROI_X` | R | `[15:0]`：`X_min`；`[31:16]`：`X_max`（水平邊界，單位 px） |
+| **`0x14`** | `REG_ROI_Y` | R | `[15:0]`：`Y_min`；`[31:16]`：`Y_max`（垂直邊界，單位 px） |
+| **`0x18`** | `REG_IMG_BASE` | R/W | DDR3 原始影像實體起始位址（如 `0x1000_0000`） |
 | **`0x1C`** | `REG_IMG_META` | R/W | `[15:0]`：`img_width`（預設 `640`）；`[31:16]`：`img_height`（預設 `480`） |
-| **`0x20`** | `REG_RD_CNT` | R | `memory #access`：B3 讀取 DDR3 總拍數（`RVALID && RREADY` 累加） |
-| **`0x24`** | `REG_WR_CNT` | R | `memory #access`：B3 寫回 DDR3 總拍數（純讀串流架構下固定為 `0`） |
+| **`0x20`** | `REG_RD_CNT` | R | Memory `#access`：B3 讀取 DDR3 總拍數（`RVALID && RREADY`） |
+| **`0x24`** | `REG_WR_CNT` | R | Memory `#access`：B3 寫回 DDR3 總拍數（純讀串流架構固定為 `0`） |
+| **`0x28`** | `REG_THRESH` | R/W | `[7:0]`：`edge_th`（預設 `80`）；`[23:8]`：`row_th`（預設 `25`），對應 B4 `param:` |
 
-### 5.2 B3 AXI4-Full Master 狀態機（FSM）
+> `0x00`～`0x08` 沿用 HW2/HW4 暫存器習慣；`0x28` 為 v2 補齊之可調門檻暫存器（未寫入時保留預設值 `80` / `25`）。
 
-```text
-[S_IDLE] --(start=1)--> [S_SEND_AR] --(ARVALID & ARREADY)--> [S_WAIT_R]
-   ^                        ^                                    |
-   |                        | (RLAST=1 且 beats_left > 16)       | (RVALID & RREADY: mem_rd_cnt++)
-   |                        +------------------------------------+
-   +--(frame_done=1)------- [S_DONE] <--(RLAST=1 且已讀完)-------+
+### 4.2 FSM 狀態機設計
+
+#### （1）PL 端 B3 `AXI-M` Master FSM（Burst-16 讀取 DDR3）
+
+```mermaid
+stateDiagram-v2
+    [*] --> S_IDLE
+    S_IDLE --> S_CFG_LATCH : start_pulse == 1\n鎖存 img_base / total_beats / rd_cnt=0
+    S_CFG_LATCH --> S_AR_REQ : arvalid=1\naraddr, arlen=15, arsize=2, arburst=INCR
+    S_AR_REQ --> S_AR_REQ : !(arvalid && arready)
+    S_AR_REQ --> S_R_BURST : arvalid && arready\narvalid=0, rready=1
+    S_R_BURST --> S_R_BURST : rvalid && rready && !rlast\n送 RGB888 至 B4, rd_cnt++
+    S_R_BURST --> S_CHECK_DONE : rvalid && rready && rlast\naddr += 64, beats_left -= 16
+    S_CHECK_DONE --> S_AR_REQ : beats_left > 0\n(尾段不足 16 拍動態設 arlen)
+    S_CHECK_DONE --> S_ERROR : rresp != OKAY\n鎖存錯誤旗標
+    S_CHECK_DONE --> S_DONE_IRQ : beats_left == 0
+    S_DONE_IRQ --> S_IDLE : 發單拍 frame_done
+    S_ERROR --> S_IDLE : 回報狀態等待復位
 ```
 
-### 5.3 端到端資料與控制流程（AoV）
+#### （2）PS 端 B6 `edge_app.c` 主流程 FSM（對應白板「`FSM 自己`」）
 
-```text
-[Thread 1: 中斷與辨識主迴圈]
-  SW7 上升緣 ─> B1 拉高 IRQ #61 ─> B5 ISR 寫 0x08 清中斷並喚醒 read()
-    ─> B6 寫入 0x18/0x1C/0x00[0]=1 ─> B3 從 DDR3 Burst 讀圖進 B4 (累計 mem_rd_cnt)
-    ─> B4 管線算完 ROI ─> 觸發 B1 accel_done_pulse ─> B5 再次喚醒 read()
-    ─> B6 讀取 0x10/0x14 裁切 OCR ─> USB 網卡 HTTPS POST 寫入 Google 試算表
-    ─> B6 寫入 0x00[1]=1 開閘 3 秒後寫 0 關閘（受 B1 防砸 OR 閘保護）
-
-[Thread 2: 背景遠端開閘輪詢]
-  每 2 秒透過 USB 網卡 GET Google Apps Script
-    ─> 若回傳 "OPEN"（雲端同時將 F1 重置為 "CLOSE"）─> 呼叫 set_gate(1) 開閘 3 秒後關閘
+```mermaid
+stateDiagram-v2
+    [*] --> A_WAIT_IRQ
+    A_WAIT_IRQ --> A_TRIG_PL : read() 回傳 irq_sw7 (0x01)\n寫入 img_base/meta/thresh + start=1
+    A_TRIG_PL --> A_WAIT_DONE : 阻塞等待 read()
+    A_WAIT_DONE --> A_OCR_CROP : read() 回傳 irq_done (0x02)\n讀取 ROI (0x10/0x14) 與 rd_cnt (0x20)
+    A_OCR_CROP --> A_LOG_SQLITE : mmap DDR3 裁切 ROI\n字元模板比對產出車牌字串
+    A_LOG_SQLITE --> A_OPEN_GATE : 本地寫入 SQLite (synced=0)\n不等待網路以免卡閘門
+    A_OPEN_GATE --> A_WAIT_CLOSE : write() ctrl=0x02 (LED0 亮)
+    A_WAIT_CLOSE --> A_WAIT_IRQ : 放行 3 秒後 write() ctrl=0x00\n(實際落閘仍受 PL 防砸 SW6 保護)
 ```
+
+### 4.3 端到端資料與控制流程 (AoV Flowchart)
+
+```mermaid
+flowchart LR
+    T0["SW7 壓線 (3.3V 上升緣)"] --> T1["B1 去彈跳並鎖存 IRQ #61"]
+    T1 --> T2["B5 ISR 寫 0x08 清中斷並喚醒 T1"]
+    T2 --> T3["B6 寫 0x18/0x1C/0x28 與 0x00[0]=1"]
+    T3 --> T4["B3 走 S_AXI_HP0 Burst 讀 DDR3"]
+    T4 --> T5["B4 單次管線計算 ROI 並發 done_irq"]
+    T5 --> T6["B6 讀 ROI 座標 → 裁切 OCR"]
+    T6 --> T7["寫入本地 SQLite (synced=0)"]
+    T6 --> T8["寫 0x00[1]=1 開閘 (B1 防砸互鎖)"]
+    T7 -.非同步背景 T2.-> T9["USB 網卡 POST → B7 Google Sheets"]
+    T9 -.每 2 秒輪詢 T3.-> T10["GET F1=OPEN → 遠端開閘 (防砸保護)"]
+```
+
+### 4.4 API 契約定義（供人工維護與 AI 精準產碼）
+
+| 介面邊界 | 函式／結構／URL 契約 | 說明 |
+| :--- | :--- | :--- |
+| **B5 ↔ B6** | `struct parking_evt { uint32_t status, roi_x, roi_y, rd_cnt, wr_cnt; };` | 20 Bytes，`read()` 阻塞返回 |
+| **B5 ↔ B6** | `struct parking_cmd { uint32_t ctrl, img_base, img_meta, thresh_cfg; };` | 16 Bytes，`write()` 下達控制與參數 |
+| **B6 → B7 (POST)** | `{"plate":"ABC-1234","status":"IN","latency_ms":145}` | 回傳 `{"result":"success","plate":"ABC-1234"}` |
+| **B6 ← B7 (GET)** | `GET <GAS_URL>` | 回傳 `{"remote_gate_cmd":"OPEN" \| "CLOSE"}`（讀後自動重置 `F1`） |
+| **OpenCV Golden 對 PL** | `cv2.cvtColor` → 定點 `(77R+150G+29B)>>8`；`cv2.Sobel(dx=1,ksize=3)` → `abs((p02+2p12+p22)-(p00+2p10+p20))` | 確保 Golden Model 與 Verilog 定點移位結果一致（容許 ±2 px 誤差） |
 
 ---
 
-## 6. 程式與硬體檔案架構與大致程式碼 (Code Structure & Skeletons)
+## 5. 專案目錄、建置部署與核心程式碼骨架 (Code Structure)
 
-### 6.1 檔案架構與建置部署關係圖
-
-![程式與硬體檔案架構關係圖（中文版）](https://github.com/C111112102/F115112106-SOC_Final/blob/main/image/Gemini_Generated_Image_e907ef5376a11a76.jpeg)
-
-> *補充說明*：執行 `xsim 模擬驗證` 時，除了圖中箭頭指向的 `tb/tb_parking_ip.v` 與 `golden_model.py` 產出之 `.hex` 檔外，亦會一併載入 `rtl/` 內的 5 個 Verilog 檔案進行模擬驗證。
+### 5.1 目錄架構（13 個核心檔案，標示 PS / PL 所屬分層）
 
 ```text
-├── README.md                      # 本技術報告
-├── docs/                          # system_arch.png / code_structure.png / BD 與波形截圖
-├── rtl/                           # PL 端硬體模組 [B1～B4]
-├── constraints/                   # 開發板腳位約束 (.xdc)
-├── tb/                            # RTL 模擬測試台
-├── driver/                        # Linux 核心驅動模組 [B5] 與 Makefile
-├── app/                           # Python 黃金模型、主控 App [B6]、純軟體對照組
-└── cloud/                         # Google Apps Script 雲端腳本 [B7]
+zynq7020-smart-parking/
+├── rtl/                                # [PL Soft IP 層]
+│   ├── parking_ip_v1_0.v               # 頂層包裝 (連接 B1~B4 與 AXI 埠)
+│   ├── sensor_gate_ctrl.v              # B1：去彈跳、IRQ #61 鎖存、硬體防砸互鎖
+│   ├── parking_ip_S00_AXI.v            # B2：AXI-S (AXI4-Lite Slave 0x00~0x28)
+│   ├── axi_master_reader.v             # B3：AXI-M (AXI4-Full Master Burst-16)
+│   └── plate_roi_accel.v               # B4：RGB2Gray + Sobel |Gx| + 投影 ROI
+├── constraints/                        # [PL 腳位約束]
+│   └── pin_constraints.xdc             # LED0(M15)、SW6(H20)、SW7(J20) LVCMOS33
+├── tb/                                 # [RTL 模擬驗證]
+│   └── tb_parking_ip.v                 # 讀 .hex 測試圖驗證 ROI、防砸與 mem_rd_cnt
+├── driver/                             # [PS Kernel 驅動層]
+│   ├── parking_drv.c                   # B5：/dev/parking_io + IRQ #61 + 0x00~0x28
+│   └── Makefile                        # PetaLinux 2018.3 Docker 交叉編譯設定
+├── app/                                # [PS 應用層 & 基準驗證]
+│   ├── edge_app.c                      # B6：主流程 FSM + SQLite + HTTPS 多執行緒
+│   ├── sw_baseline.c                   # 對照組：純 ARM 軟體運算 + Cold/Warm 計時
+│   └── golden_model.py                 # Python OpenCV 產生 .hex 與標準 ROI 答案
+├── cloud/                              # [雲端服務層]
+│   └── apps_script.gs                  # B7：Google Sheets doPost / doGet 腳本
+└── docs/                               # 模擬波形、Block Design、PPA 報表與架構圖
 ```
 
----
+### 5.2 核心程式碼骨架節錄
 
-### 6.2 `rtl/` — PL 端硬體模組骨架（B1～B4）
-
-#### `rtl/parking_ip_v1_0.v`（Custom IP 頂層 Wrapper）
-
-```verilog
-module parking_ip_v1_0 #(
-    parameter integer C_S00_AXI_DATA_WIDTH = 32,
-    parameter integer C_S00_AXI_ADDR_WIDTH = 6   // 擴增至 6-bit 支援 0x00~0x3F
-)(
-    // 外部實體腳位與中斷
-    input  wire [7:0] sws_8bits,
-    output wire [7:0] leds_8bits,
-    output wire       irq_out,
-    // AXI4-Lite Slave (接 M_AXI_GP0)
-    input  wire       s00_axi_aclk, s00_axi_aresetn,
-    input  wire [5:0] s00_axi_awaddr, /* ... 其餘標準 AXI4-Lite 訊號 ... */
-    // AXI4-Full Master Read (接 S_AXI_HP0)
-    output wire [31:0] m00_axi_araddr,
-    output wire [7:0]  m00_axi_arlen,
-    output wire [2:0]  m00_axi_arsize,
-    output wire [1:0]  m00_axi_arburst,
-    output wire        m00_axi_arvalid,
-    input  wire        m00_axi_arready,
-    input  wire [31:0] m00_axi_rdata,
-    input  wire        m00_axi_rlast, m00_axi_rvalid,
-    output wire        m00_axi_rready
-);
-    // 內部控制 / 狀態 / 串流連線
-    wire        start_pulse, gate_open_cmd, irq_clr_pulse;
-    wire        pix_valid, frame_done, accel_busy, accel_done_pulse, gate_actual_open;
-    wire [1:0]  irq_cause;
-    wire [31:0] img_base, img_meta, pix_data, mem_rd_cnt, mem_wr_cnt;
-    wire [15:0] roi_xmin, roi_xmax, roi_ymin, roi_ymax;
-
-    // [B1] 感測同步、雙來源中斷與硬體防砸互鎖
-    sensor_gate_ctrl u_b1 (
-        .clk(s00_axi_aclk), .rst_n(s00_axi_aresetn),
-        .sws_8bits(sws_8bits), .accel_done_pulse(accel_done_pulse),
-        .gate_open_cmd(gate_open_cmd), .irq_clr(irq_clr_pulse),
-        .irq_out(irq_out), .irq_cause(irq_cause),
-        .gate_actual_open(gate_actual_open), .leds_8bits(leds_8bits)
-    );
-
-    // [B2] AXI4-Lite Slave 暫存器解碼
-    parking_ip_S00_AXI u_b2 ( /* 連接 AXI4-Lite、控制線與 B1/B3/B4 狀態暫存器 */ );
-
-    // [B3] AXI4-Full Master Burst-16 讀圖與 #access 計數
-    axi_master_reader #(.BURST_LEN(16)) u_b3 (
-        .clk(s00_axi_aclk), .rst_n(s00_axi_aresetn),
-        .start(start_pulse), .base_addr(img_base),
-        .total_beats(img_meta[15:0] * img_meta),
-        .pix_valid(pix_valid), .pix_data(pix_data), .pix_ready(1'b1),
-        .frame_done(frame_done), .mem_rd_cnt(mem_rd_cnt), .mem_wr_cnt(mem_wr_cnt),
-        .M_AXI_ARADDR(m00_axi_araddr), .M_AXI_ARLEN(m00_axi_arlen),
-        .M_AXI_ARSIZE(m00_axi_arsize), .M_AXI_ARBURST(m00_axi_arburst),
-        .M_AXI_ARVALID(m00_axi_arvalid), .M_AXI_ARREADY(m00_axi_arready),
-        .M_AXI_RDATA(m00_axi_rdata), .M_AXI_RLAST(m00_axi_rlast),
-        .M_AXI_RVALID(m00_axi_rvalid), .M_AXI_RREADY(m00_axi_rready)
-    );
-
-    // [B4] 車牌 ROI 定位加速器（RGB2Gray -> Sobel -> 列投影）
-    plate_roi_accel u_b4 (
-        .clk(s00_axi_aclk), .rst_n(s00_axi_aresetn),
-        .start(start_pulse), .img_w(img_meta[15:0]), .img_h(img_meta),
-        .pix_valid(pix_valid), .rgb_in(pix_data[23:0]), .frame_done_in(frame_done),
-        .accel_busy(accel_busy), .accel_done_pulse(accel_done_pulse),
-        .roi_xmin(roi_xmin), .roi_xmax(roi_xmax), .roi_ymin(roi_ymin), .roi_ymax(roi_ymax)
-    );
-endmodule
-```
-
-#### `rtl/sensor_gate_ctrl.v`（[B1] 感測中斷與防砸互鎖）
-
+#### PL 端 `sensor_gate_ctrl.v`（B1：GPIO + 防砸互鎖）
 ```verilog
 module sensor_gate_ctrl (
     input  wire       clk, rst_n,
     input  wire [7:0] sws_8bits,
-    input  wire       accel_done_pulse, gate_open_cmd, irq_clr,
+    input  wire       accel_done_pulse,
+    input  wire       gate_open_cmd,
+    input  wire       irq_clr,
     output reg        irq_out,
-    output reg  [1:0] irq_cause,        // [0]: SW7, [1]: B4 完成
+    output reg  [1:0] irq_cause,         // [0]: SW7 觸發, [1]: B4 完成
     output wire       gate_actual_open,
     output wire [7:0] leds_8bits
 );
     reg [7:0] sw_d1, sw_d2, sw_d3;
     always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            sw_d1 <= 8'd0; sw_d2 <= 8'd0; sw_d3 <= 8'd0;
-        end else begin
-            sw_d1 <= sws_8bits; sw_d2 <= sw_d1; sw_d3 <= sw_d2;
-        end
+        if (!rst_n) begin sw_d1 <= 0; sw_d2 <= 0; sw_d3 <= 0; end
+        else        begin sw_d1 <= sws_8bits; sw_d2 <= sw_d1; sw_d3 <= sw_d2; end
     end
     wire sw7_posedge = sw_d2[7] & ~sw_d3[7];
     wire sw6_crush   = sw_d2[6];
@@ -277,277 +507,64 @@ module sensor_gate_ctrl (
         end
     end
 
-    assign gate_actual_open = gate_open_cmd | sw6_crush; // 硬體防砸互鎖
-    assign leds_8bits       = {4'b0, irq_out, irq_cause[1], sw6_crush, gate_actual_open};
+    assign gate_actual_open = gate_open_cmd | sw6_crush;
+    assign leds_8bits = {4'b0, irq_out, irq_cause[1], sw6_crush, gate_actual_open};
 endmodule
 ```
 
-#### `rtl/parking_ip_S00_AXI.v`（[B2] AXI4-Lite Slave 暫存器解碼核心）
-
+#### PL 端 `parking_ip_S00_AXI.v`（B2：AXI-S 暫存器解碼核心）
 ```verilog
-// 標準 AXI4-Lite awready/wready/bvalid/arready/rvalid 交握沿用 HW2 模板
 wire       slv_reg_wren = axi_wready && S_AXI_WVALID && axi_awready && S_AXI_AWVALID;
-wire [3:0] wr_idx       = axi_awaddr[5:2];
+wire [3:0] wr_idx       = axi_awaddr[5:2]; // C_S00_AXI_ADDR_WIDTH = 6
 wire [3:0] rd_idx       = axi_araddr[5:2];
 
 always @(posedge S_AXI_ACLK) begin
     if (!S_AXI_ARESETN) begin
-        gate_open_cmd <= 1'b0; img_base_addr <= 32'd0;
-        img_meta <= {16'd480, 16'd640};
+        gate_open_cmd <= 1'b0; img_base_addr <= 32'h1000_0000;
+        img_meta <= {16'd480, 16'd640}; thresh_cfg <= {8'd0, 16'd25, 8'd80};
         start_accel_pulse <= 1'b0; irq_clr_pulse <= 1'b0;
     end else begin
-        start_accel_pulse <= 1'b0; irq_clr_pulse <= 1'b0; // 單拍脈衝
+        start_accel_pulse <= 1'b0;
+        irq_clr_pulse     <= 1'b0;
         if (slv_reg_wren) begin
             case (wr_idx)
                 4'h0: begin start_accel_pulse <= S_AXI_WDATA[0]; gate_open_cmd <= S_AXI_WDATA[1]; end
                 4'h2: irq_clr_pulse <= S_AXI_WDATA[0]; // 0x08
                 4'h6: img_base_addr <= S_AXI_WDATA;    // 0x18
                 4'h7: img_meta      <= S_AXI_WDATA;    // 0x1C
+                4'hA: thresh_cfg    <= S_AXI_WDATA;    // 0x28 [7:0]=EDGE_TH, [23:8]=ROW_TH
                 default: ;
             endcase
         end
     end
 end
-
-always @(*) begin
-    case (rd_idx)
-        4'h0: reg_data_out = {30'd0, gate_open_cmd, 1'b0};
-        4'h1: reg_data_out = {24'd0, sws_8bits};
-        4'h3: reg_data_out = {28'd0, gate_actual_open, accel_busy, irq_cause};
-        4'h4: reg_data_out = {roi_xmax, roi_xmin};
-        4'h5: reg_data_out = {roi_ymax, roi_ymin};
-        4'h6: reg_data_out = img_base_addr;
-        4'h7: reg_data_out = img_meta;
-        4'h8: reg_data_out = mem_rd_cnt;
-        4'h9: reg_data_out = mem_wr_cnt;
-        default: reg_data_out = 32'd0;
-    endcase
-end
 ```
 
-#### `rtl/axi_master_reader.v`（[B3] AXI4-Full Master Burst-16 讀取與 `#access` 計數）
-
+#### PL 端 `axi_master_reader.v`（B3：AXI-M Burst-16 讀取 DDR3）
 ```verilog
-module axi_master_reader #(parameter integer BURST_LEN = 16)(
-    input  wire        clk, rst_n, start,
-    input  wire [31:0] base_addr, total_beats,
-    output wire        pix_valid,
-    output wire [31:0] pix_data,
-    input  wire        pix_ready,
-    output reg         frame_done,
-    output reg  [31:0] mem_rd_cnt, mem_wr_cnt,
-    output reg  [31:0] M_AXI_ARADDR,
-    output wire [7:0]  M_AXI_ARLEN,
-    output wire [2:0]  M_AXI_ARSIZE,
-    output wire [1:0]  M_AXI_ARBURST,
-    output reg         M_AXI_ARVALID,
-    input  wire        M_AXI_ARREADY,
-    input  wire [31:0] M_AXI_RDATA,
-    input  wire        M_AXI_RLAST, M_AXI_RVALID,
-    output wire        M_AXI_RREADY
-);
-    localparam S_IDLE = 2'd0, S_SEND_AR = 2'd1, S_WAIT_R = 2'd2, S_DONE = 2'd3;
-    reg [1:0]  state;
-    reg [31:0] beats_left;
-
-    assign M_AXI_ARLEN   = BURST_LEN - 1; // 15 -> 16 beats / burst
-    assign M_AXI_ARSIZE  = 3'b010;        // 4 Bytes / beat
-    assign M_AXI_ARBURST = 2'b01;         // INCR
-    assign M_AXI_RREADY  = (state == S_WAIT_R) && pix_ready;
-    assign pix_valid     = (state == S_WAIT_R) && M_AXI_RVALID;
-    assign pix_data      = M_AXI_RDATA;
-
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            state <= S_IDLE; M_AXI_ARVALID <= 1'b0; frame_done <= 1'b0;
-            mem_rd_cnt <= 32'd0; mem_wr_cnt <= 32'd0;
-        end else begin
-            frame_done <= 1'b0;
-            case (state)
-                S_IDLE: if (start) begin
-                    M_AXI_ARADDR <= base_addr; beats_left <= total_beats;
-                    mem_rd_cnt <= 32'd0; M_AXI_ARVALID <= 1'b1; state <= S_SEND_AR;
-                end
-                S_SEND_AR: if (M_AXI_ARVALID && M_AXI_ARREADY) begin
-                    M_AXI_ARVALID <= 1'b0; state <= S_WAIT_R;
-                end
-                S_WAIT_R: if (M_AXI_RVALID && M_AXI_RREADY) begin
-                    mem_rd_cnt <= mem_rd_cnt + 1'b1;
-                    if (M_AXI_RLAST) begin
-                        if (beats_left <= BURST_LEN) state <= S_DONE;
-                        else begin
-                            beats_left <= beats_left - BURST_LEN;
-                            M_AXI_ARADDR <= M_AXI_ARADDR + (BURST_LEN * 4);
-                            M_AXI_ARVALID <= 1'b1; state <= S_SEND_AR;
-                        end
-                    end
-                end
-                S_DONE: begin frame_done <= 1'b1; state <= S_IDLE; end
-            endcase
-        end
-    end
-endmodule
+assign M_AXI_ARLEN   = BURST_LEN - 1; // 15 (16 Beats)
+assign M_AXI_ARSIZE  = 3'b010;        // 4 Bytes / beat
+assign M_AXI_ARBURST = 2'b01;         // INCR
+assign M_AXI_RREADY  = (state == S_WAIT_R) && pix_ready;
+assign pix_valid     = (state == S_WAIT_R) && M_AXI_RVALID;
+assign pix_data      = M_AXI_RDATA;
+// 在 S_WAIT_R：if (M_AXI_RVALID && M_AXI_RREADY) mem_rd_cnt <= mem_rd_cnt + 1'b1;
+// (尾段 beats_left < BURST_LEN 時需動態計算 ARLEN，並補齊 4KB 邊界保護與未用寫通道 Tie-off)
 ```
 
-#### `rtl/plate_roi_accel.v`（[B4] 車牌 ROI 定位管線核心）
-
-```verilog
-module plate_roi_accel #(
-    parameter integer EDGE_TH = 80,
-    parameter integer ROW_TH  = 25
-)(
-    input  wire        clk, rst_n, start, pix_valid, frame_done_in,
-    input  wire [15:0] img_w, img_h,
-    input  wire [23:0] rgb_in,
-    output reg         accel_busy, accel_done_pulse,
-    output reg  [15:0] roi_xmin, roi_xmax, roi_ymin, roi_ymax
-);
-    // Stage 1: 定點數 RGB2Gray
-    wire [7:0] gray = (rgb_in*8'd77 + rgb_in[15:8]*8'd150 + rgb_in[7:0]*8'd29) >> 8;
-
-    // Stage 2: 2-Line Buffer (BRAM) + 3x3 滑動視窗 -> Sobel |Gx| (實作時補齊行緩衝)
-    wire signed [10:0] gx     = (p02 + (p12 << 1) + p22) - (p00 + (p10 << 1) + p20);
-    wire        [10:0] abs_gx = gx[10] ? -gx : gx;
-    wire               is_edge = (abs_gx > EDGE_TH);
-
-    // Stage 3: 列邊緣投影統計與邊界框更新
-    reg [15:0] x_cnt, y_cnt, row_edge_sum, row_xmin, row_xmax;
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            accel_busy <= 1'b0; accel_done_pulse <= 1'b0;
-            roi_xmin <= 16'hFFFF; roi_xmax <= 0; roi_ymin <= 16'hFFFF; roi_ymax <= 0;
-        end else begin
-            accel_done_pulse <= 1'b0;
-            if (start) begin
-                accel_busy <= 1'b1; x_cnt <= 0; y_cnt <= 0;
-                row_edge_sum <= 0; row_xmin <= 16'hFFFF; row_xmax <= 0;
-                roi_xmin <= 16'hFFFF; roi_xmax <= 0; roi_ymin <= 16'hFFFF; roi_ymax <= 0;
-            end else if (accel_busy && pix_valid) begin
-                if (is_edge) begin
-                    row_edge_sum <= row_edge_sum + 1'b1;
-                    if (x_cnt < row_xmin) row_xmin <= x_cnt;
-                    if (x_cnt > row_xmax) row_xmax <= x_cnt;
-                end
-                if (x_cnt == img_w - 1) begin
-                    if (row_edge_sum >= ROW_TH) begin
-                        if (y_cnt < roi_ymin)    roi_ymin <= y_cnt;
-                        if (y_cnt > roi_ymax)    roi_ymax <= y_cnt;
-                        if (row_xmin < roi_xmin) roi_xmin <= row_xmin;
-                        if (row_xmax > roi_xmax) roi_xmax <= row_xmax;
-                    end
-                    x_cnt <= 0; y_cnt <= y_cnt + 1'b1;
-                    row_edge_sum <= 0; row_xmin <= 16'hFFFF; row_xmax <= 0;
-                end else x_cnt <= x_cnt + 1'b1;
-            end
-            if (frame_done_in && accel_busy) begin
-                accel_busy <= 1'b0; accel_done_pulse <= 1'b1;
-            end
-        end
-    end
-endmodule
-```
-
----
-
-### 6.3 `constraints/` — 實體腳位約束骨架
-
-#### `constraints/pin_constraints.xdc`
-
-```xdc
-# 註：以下 LED / SW 腳位為沿用前次作業紀錄之參考值，實作前請依實體開發板原理圖最終確認
-set_property IOSTANDARD LVCMOS33 [get_ports {leds_8bits[*]}]
-set_property PACKAGE_PIN T22 [get_ports {leds_8bits[0]}]
-set_property PACKAGE_PIN T21 [get_ports {leds_8bits[1]}]
-set_property PACKAGE_PIN U22 [get_ports {leds_8bits[2]}]
-set_property PACKAGE_PIN U21 [get_ports {leds_8bits[3]}]
-set_property PACKAGE_PIN V22 [get_ports {leds_8bits[4]}]
-set_property PACKAGE_PIN W22 [get_ports {leds_8bits[5]}]
-set_property PACKAGE_PIN U19 [get_ports {leds_8bits[6]}]
-set_property PACKAGE_PIN U14 [get_ports {leds_8bits[7]}]
-
-set_property IOSTANDARD LVCMOS33 [get_ports {sws_8bits[*]}]
-set_property PACKAGE_PIN F22 [get_ports {sws_8bits[0]}]
-set_property PACKAGE_PIN G22 [get_ports {sws_8bits[1]}]
-set_property PACKAGE_PIN H22 [get_ports {sws_8bits[2]}]
-set_property PACKAGE_PIN F21 [get_ports {sws_8bits[3]}]
-# sws_8bits[4..7] 將於整合階段補齊並與開發板手冊核對
-```
-
----
-
-### 6.4 `tb/` — RTL 模擬測試台骨架
-
-#### `tb/tb_parking_ip.v`
-
-```verilog
-`timescale 1ns/1ps
-module tb_parking_ip;
-    reg clk = 0, rst_n = 0;
-    always #5 clk = ~clk; // 100 MHz
-
-    reg  [7:0]  sws = 8'd0;
-    wire [7:0]  leds;
-    wire        irq_out;
-    reg  [31:0] fake_ddr [0:307199]; // 640*480 模擬記憶體
-
-    // TODO: 例化 parking_ip_v1_0 與 AXI4-Lite/Full BFM 模型
-    initial begin
-        $readmemh("test_plate.hex", fake_ddr); // 讀取 golden_model.py 產出之測試圖
-        #50 rst_n = 1;
-
-        // Case 1: 測試 SW7 進場觸發中斷
-        #20 sws[7] = 1'b1; #20 sws[7] = 1'b0;
-        // -> 確認 irq_out == 1，接著 AXI-Lite 寫 0x08[0]=1 清中斷
-
-        // Case 2: 測試 SW6 防砸車互鎖（軟體關閘時仍強制開閘）
-        #20 sws[6] = 1'b1;
-        #20 if (leds[0] !== 1'b1) $display("[FAIL] Crush protection failed!");
-        else                      $display("[PASS] Crush protection active.");
-
-        // Case 3 & 4: 寫 0x18/0x1C/0x00[0]=1 啟動 B3+B4，等待完成中斷並比對 ROI 與 0x20 讀次數
-        // 期待：mem_rd_cnt == 307200, ROI 與 Golden 誤差 <= 2 px
-        #1000 $finish;
-    end
-endmodule
-```
-
----
-
-### 6.5 `driver/` — Linux 核心驅動骨架（B5）
-
-#### `driver/parking_drv.c`（沿用 HW4 動態映射 GIC SPI `#61` 與 `miscdevice`）
-
+#### PS 端 `parking_drv.c`（B5：核心驅動節錄）
 ```c
-#include <linux/module.h>
-#include <linux/fs.h>
-#include <linux/miscdevice.h>
-#include <linux/uaccess.h>
-#include <linux/io.h>
-#include <linux/interrupt.h>
-#include <linux/wait.h>
-#include <linux/of.h>
-#include <linux/of_irq.h>
-
-#define BASE_ADDR       0x43C00000
-#define MAP_SIZE        0x1000
-#define HW_SPI_IRQ_ID   61
-#define REG_CTRL        0x00
-#define REG_IRQ_CLR     0x08
-#define REG_STATUS      0x0C
-#define REG_ROI_X       0x10
-#define REG_ROI_Y       0x14
-#define REG_IMG_BASE    0x18
-#define REG_IMG_META    0x1C
-#define REG_RD_CNT      0x20
-#define REG_WR_CNT      0x24
-
-struct parking_evt { u32 status, roi_x, roi_y, rd_cnt, wr_cnt; };
-struct parking_cmd { u32 ctrl, img_base, img_meta; };
-
-static void __iomem *base;
-static int linux_irq = -1;
-static DECLARE_WAIT_QUEUE_HEAD(irq_wq);
-static atomic_t irq_flag = ATOMIC_INIT(0);
+#define BASE_ADDR     0x43C00000
+#define REG_CTRL      0x00
+#define REG_IRQ_CLR   0x08
+#define REG_STATUS    0x0C
+#define REG_ROI_X     0x10
+#define REG_ROI_Y     0x14
+#define REG_IMG_BASE  0x18
+#define REG_IMG_META  0x1C
+#define REG_RD_CNT    0x20
+#define REG_WR_CNT    0x24
+#define REG_THRESH    0x28
 
 static irqreturn_t parking_isr(int irq, void *dev_id) {
     iowrite32(0x01, base + REG_IRQ_CLR);
@@ -555,220 +572,11 @@ static irqreturn_t parking_isr(int irq, void *dev_id) {
     wake_up_interruptible(&irq_wq);
     return IRQ_HANDLED;
 }
-
-static ssize_t parking_read(struct file *f, char __user *buf, size_t len, loff_t *off) {
-    struct parking_evt evt;
-    if (wait_event_interruptible(irq_wq, atomic_read(&irq_flag) != 0))
-        return -ERESTARTSYS;
-    atomic_set(&irq_flag, 0);
-    evt.status = ioread32(base + REG_STATUS);
-    evt.roi_x  = ioread32(base + REG_ROI_X);
-    evt.roi_y  = ioread32(base + REG_ROI_Y);
-    evt.rd_cnt = ioread32(base + REG_RD_CNT);
-    evt.wr_cnt = ioread32(base + REG_WR_CNT);
-    return copy_to_user(buf, &evt, sizeof(evt)) ? -EFAULT : sizeof(evt);
-}
-
-static ssize_t parking_write(struct file *f, const char __user *buf, size_t len, loff_t *off) {
-    struct parking_cmd cmd;
-    if (copy_from_user(&cmd, buf, sizeof(cmd))) return -EFAULT;
-    if (cmd.img_base) iowrite32(cmd.img_base, base + REG_IMG_BASE);
-    if (cmd.img_meta) iowrite32(cmd.img_meta, base + REG_IMG_META);
-    iowrite32(cmd.ctrl, base + REG_CTRL);
-    return sizeof(cmd);
-}
-
-static int map_hw_spi_irq(unsigned int hwirq) {
-    struct device_node *np = of_find_compatible_node(NULL, NULL, "arm,cortex-a9-gic");
-    struct of_phandle_args oirq;
-    int irq = 0;
-    if (np) {
-        oirq.np = np; oirq.args_count = 3;
-        oirq.args[0] = 0; oirq.args[1] = hwirq - 32; oirq.args[2] = IRQ_TYPE_EDGE_RISING;
-        irq = irq_create_of_mapping(&oirq);
-        of_node_put(np);
-    }
-    return irq;
-}
-
-static const struct file_operations fops = {
-    .owner = THIS_MODULE, .read = parking_read, .write = parking_write,
-};
-static struct miscdevice dev = {
-    .minor = MISC_DYNAMIC_MINOR, .name = "parking_io", .fops = &fops, .mode = 0666,
-};
-// __init: ioremap() -> map_hw_spi_irq(61) -> request_irq() -> misc_register(&dev)
-// __exit: misc_deregister() -> free_irq() -> iounmap()
-MODULE_LICENSE("GPL");
+// read(): wait_event_interruptible -> 讀取 STATUS/ROI/RD_CNT/WR_CNT 並 copy_to_user
+// write(): copy_from_user -> 非零才更新 BASE/META/THRESH，最後寫入 CTRL
 ```
 
-#### `driver/Makefile`
-
-```makefile
-obj-m := parking_drv.o
-
-# 於 PetaLinux Docker 容器內執行：
-# make -C "$KDIR" M="$PWD" ARCH=arm CROSS_COMPILE="$REAL_PREFIX" modules
-```
-
----
-
-### 6.6 `app/` — 黃金模型、邊緣主程式（B6）與軟體對照組
-
-#### `app/golden_model.py`（轉 `.hex` 與產出標準 ROI 座標）
-
-```python
-import cv2, numpy as np
-
-def run_golden(img_path, hex_out="test_plate.hex", edge_th=80, row_th=25):
-    bgr = cv2.imread(img_path)
-    bgr = cv2.resize(bgr, (640, 480))
-    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-
-    # 1. 輸出 32-bit 0x00RRGGBB 格式 .hex 供 Testbench $readmemh 載入
-    with open(hex_out, "w") as f:
-        for r, g, b in rgb.reshape(-1, 3):
-            f.write(f"00{r:02x}{g:02x}{b:02x}\n")
-
-    # 2. 與 RTL B4 完全一致的定點 RGB2Gray + Sobel |Gx| + 列投影
-    gray = ((rgb[:,:,0].astype(np.uint32)*77 +
-             rgb[:,:,1].astype(np.uint32)*150 +
-             rgb[:,:,2].astype(np.uint32)*29) >> 8).astype(np.int32)
-    gx = np.abs(cv2.Sobel(gray.astype(np.float32), cv2.CV_32F, 1, 0, ksize=3))
-    edges = gx > edge_th
-
-    row_sum = edges.sum(axis=1)
-    cand_y = np.where(row_sum >= row_th)[0]
-    if len(cand_y) == 0:
-        return None
-    cand_x = np.where(edges[cand_y, :].any(axis=0))[0]
-    return int(cand_x.min()), int(cand_x.max()), int(cand_y.min()), int(cand_y.max())
-
-if __name__ == "__main__":
-    print("Golden ROI (xmin, xmax, ymin, ymax):", run_golden("sample_plate.jpg"))
-```
-
-#### `app/edge_app.c`（[B6] 雙執行緒主控程式）
-
-```c
-#include <stdio.h>
-#include <stdlib.h>
-#include <stdint.h>
-#include <string.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <pthread.h>
-
-#define GAS_URL      "[https://script.google.com/macros/s/YOUR_DEPLOY_ID/exec](https://script.google.com/macros/s/YOUR_DEPLOY_ID/exec)"
-#define IMG_DDR_PHYS 0x10000000U
-
-struct parking_evt { uint32_t status, roi_x, roi_y, rd_cnt, wr_cnt; };
-struct parking_cmd { uint32_t ctrl, img_base, img_meta; };
-
-static int dev_fd;
-static pthread_mutex_t dev_lock = PTHREAD_MUTEX_INITIALIZER;
-
-static void set_gate(int open_flag) {
-    struct parking_cmd cmd = { .ctrl = open_flag ? 0x02 : 0x00, .img_base = 0, .img_meta = 0 };
-    pthread_mutex_lock(&dev_lock);
-    write(dev_fd, &cmd, sizeof(cmd));
-    pthread_mutex_unlock(&dev_lock);
-}
-
-static void upload_to_gsheet(const char *plate, const char *status, long ms) {
-    char cmd[512];
-    snprintf(cmd, sizeof(cmd),
-        "curl -s -L -k -H \"Content-Type: application/json\" "
-        "-d '{\"plate\":\"%s\",\"status\":\"%s\",\"latency_ms\":%ld}' \"%s\" > /dev/null",
-        plate, status, ms, GAS_URL);
-    system(cmd);
-}
-
-static void *poll_remote_thread(void *arg) {
-    char buf[128];
-    while (1) {
-        FILE *fp = popen("curl -s -L -k \"" GAS_URL "\"", "r");
-        if (fp) {
-            if (fgets(buf, sizeof(buf), fp) && strstr(buf, "OPEN")) {
-                set_gate(1); sleep(3); set_gate(0);
-            }
-            pclose(fp);
-        }
-        sleep(2);
-    }
-    return NULL;
-}
-
-int main(void) {
-    dev_fd = open("/dev/parking_io", O_RDWR);
-    if (dev_fd < 0) return 1;
-
-    pthread_t th;
-    pthread_create(&th, NULL, poll_remote_thread, NULL);
-
-    struct parking_evt evt;
-    while (read(dev_fd, &evt, sizeof(evt)) == sizeof(evt)) {
-        if (evt.status & 0x01) { // SW7 進場 -> 啟動 PL 定位
-            struct parking_cmd start = { .ctrl = 0x01, .img_base = IMG_DDR_PHYS,
-                                         .img_meta = (480U << 16) | 640U };
-            pthread_mutex_lock(&dev_lock);
-            write(dev_fd, &start, sizeof(start));
-            pthread_mutex_unlock(&dev_lock);
-        }
-        if (evt.status & 0x02) { // B4 完成 -> 讀 ROI / OCR / 上傳 / 開閘
-            uint16_t xmin = evt.roi_x & 0xFFFF, xmax = evt.roi_x >> 16;
-            uint16_t ymin = evt.roi_y & 0xFFFF, ymax = evt.roi_y >> 16;
-            printf("[PL DONE] ROI=(%u,%u)-(%u,%u) mem_rd=%u\n",
-                   xmin, ymin, xmax, ymax, evt.rd_cnt);
-            // TODO: mmap DDR3 裁切 ROI 並執行字元模板比對取得 plate_str
-            upload_to_gsheet("ABC-1234", "IN", 145);
-            set_gate(1); sleep(3); set_gate(0);
-        }
-    }
-    close(dev_fd);
-    return 0;
-}
-```
-
-#### `app/sw_baseline.c`（純 ARM 軟體對照組 — 量測加速倍率）
-
-```c
-#include <stdio.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <time.h>
-
-#define W 640
-#define H 480
-
-int main(void) {
-    uint32_t *rgb  = calloc(W * H, sizeof(uint32_t));
-    uint8_t  *gray = calloc(W * H, sizeof(uint8_t));
-    struct timespec t0, t1;
-
-    // TODO: 載入測試影像進 rgb[]
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-
-    for (int i = 0; i < W * H; i++) {
-        uint8_t r = (rgb[i] >> 16) & 0xFF, g = (rgb[i] >> 8) & 0xFF, b = rgb[i] & 0xFF;
-        gray[i] = (uint8_t)((r * 77 + g * 150 + b * 29) >> 8);
-    }
-    // Sobel |Gx| 與列投影掃描計算 ymin/ymax/xmin/xmax (略)
-
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    double ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
-    printf("[SW Baseline] 640x480 latency = %.3f ms\n", ms);
-    free(rgb); free(gray);
-    return 0;
-}
-```
-
----
-
-### 6.7 `cloud/` — Google 試算表雲端腳本（B7）
-
-#### `cloud/apps_script.gs`
-
+#### 雲端 `apps_script.gs`（B7：Google Sheets Webhook）
 ```javascript
 function doPost(e) {
   var sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
@@ -777,39 +585,104 @@ function doPost(e) {
   return ContentService.createTextOutput(JSON.stringify({ result: "success", plate: d.plate }))
                        .setMimeType(ContentService.MimeType.JSON);
 }
-
 function doGet(e) {
   var sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
   var cmd = sheet.getRange("F1").getValue().toString().trim().toUpperCase();
-  if (cmd === "OPEN") {
-    sheet.getRange("F1").setValue("CLOSE"); // 讀後重置避免重複開閘
-  }
-  return ContentService.createTextOutput(
-    JSON.stringify({ remote_gate_cmd: cmd === "OPEN" ? "OPEN" : "CLOSE" })
-  ).setMimeType(ContentService.MimeType.JSON);
+  if (cmd === "OPEN") sheet.getRange("F1").setValue("CLOSE"); // 讀後重置避免重複開閘
+  return ContentService.createTextOutput(JSON.stringify({ remote_gate_cmd: cmd === "OPEN" ? "OPEN" : "CLOSE" }))
+                       .setMimeType(ContentService.MimeType.JSON);
 }
 ```
 
+### 5.3 分離式開機與掛載流程（沿用 HW3 / HW4 已驗證環境）
+
+1. **SD 卡（FAT32）檔案清單**：`BOOT.BIN` + `image.ub`（直接沿用 HW3，免重編核心）+ `parking_final.bit.bin`（Vivado `bootgen` 轉出）+ `parking_drv.ko` + `edge_app` + `sw_baseline` + 測試影像集。
+2. **板端載入指令**：
+   ```bash
+   # 1) 動態燒錄 PL Bitstream（必須先於 insmod，避免存取未就緒之 0x43C0_0000）
+   mkdir -p /lib/firmware
+   cp /mnt/parking_final.bit.bin /lib/firmware/
+   echo 0 > /sys/class/fpga_manager/fpga0/flags
+   echo parking_final.bit.bin > /sys/class/fpga_manager/fpga0/firmware
+
+   # 2) 掛載 Linux 核心驅動並確認裝置檔與中斷
+   insmod /mnt/parking_drv.ko
+   ls -l /dev/parking_io
+   cat /proc/interrupts | grep parking
+
+   # 3) 執行主程式與基準測試
+   /mnt/edge_app
+   ```
+
 ---
 
-## 7. 驗證與測試報告 (Verification: Expected v.s. Measured)
+## 6. 驗證與測試報告 (Verification: Expected vs. Measured)
 
-| 測試項目 | 測試條件 | 期待結果 | 實測結果 | 狀態 |
-| :--- | :--- | :--- | :--- | :---: |
-| **RTL 雙來源中斷** | 模擬 `SW7` 上升緣 / `accel_done_pulse` | `irq_out` 拉高；寫 `0x08[0]=1` 清零 | `[待模擬填入]` | `[ ]` |
-| **RTL 防砸硬體互鎖** | `gate_open_cmd=0`、`SW6=1` | `gate_actual_open` 強制維持 `1` | `[待模擬填入]` | `[ ]` |
-| **RTL B4 ROI 座標** | 載入 `golden_model.py` `.hex` | 座標誤差 `≤ 2 px` | `[待模擬填入]` | `[ ]` |
-| **RTL B3 `#access`** | 單張 `640 × 480`（Burst-16） | `REG_RD_CNT == 307,200`、`REG_WR_CNT == 0` | `[待模擬填入]` | `[ ]` |
-| **USB 網卡與雲端** | `udhcpc` + `curl -L -k` | 成功寫入 Google 試算表 `A:D` | `[待實測]` | `[ ]` |
-| **遠端 `F1` 開閘** | `F1` 填 `OPEN` | `≤ 3 s` 現場 LED 亮起並重置 `CLOSE` | `[待實測]` | `[ ]` |
+| 測試項目 | 對應需求 / 分層 | 預期結果 (Expected) | 實測結果 (Measured) | 狀態 |
+| :--- | :--- | :--- | :--- | :--- |
+| **V-01 入口地感單次觸發** | FR-01 / B1+B5 | `SW7` 撥上並長停，`read()` 僅喚醒 **1 次**，中斷清除成功 | `[待實測]` | ⏳ |
+| **V-02 RTL vs. Golden ROI 比對** | FR-02 / B3+B4 | `640×480` 測試圖 ROI 座標誤差 ≤ `2 px`；`mem_rd_cnt = 307,200` | `[待實測]` | ⏳ |
+| **V-03 硬體防砸安全互鎖** | FR-04 / B1 | `SW6=1` 時軟體寫 `0x00=0x00`，`LED0` 仍維持點亮；切回 `0` 才熄滅 | `[待實測]` | ⏳ |
+| **V-04 OCR 字元辨識測試集** | FR-03 / B6 | 5～10 張標準測試圖整牌辨識率 ≥ `90%` | `[待實測]` | ⏳ |
+| **V-05 斷網離線續傳** | FR-05 / B6+B7 | 拔網路線進場 2 次現場正常開閘；插回後 Google Sheets 自動補齊 2 列 | `[待實測]` | ⏳ |
+| **V-06 遠端手動強制開閘** | FR-06 / B6+B7 | 試算表 `F1` 改 `OPEN` → ≤ `3 s` 開發板 `LED0` 亮起且 `F1` 重置為 `CLOSE` | `[待實測]` | ⏳ |
 
 ---
 
-## 8. 效能、功耗、面積與記憶體存取分析 (Bonus: PPA & Memory Access)
+## 7. Bonus：PS vs. PL 效能分析、PPA 與 Memory `#access`
 
-| 評估指標 | 純 ARM 軟體對照 (`sw_baseline.c`) | 本專案軟硬體協同 (PS + PL) | 備註 |
-| :--- | :---: | :---: | :--- |
-| **單張定位耗時 (ms)** | `[待實測]` | `[待實測]`（目標 ≤ 15 ms） | 計算加速倍率 |
-| **DDR 讀取拍數 (`0x20`)** | 多次掃描原圖與中間陣列 | 預期 `307,200` beats（`19,200` bursts） | Burst-16 單次掃描 |
-| **DDR 寫入拍數 (`0x24`)** | 寫回灰階與邊緣圖 | `0` beats | 免寫回中間影像 |
-| **Vivado Area / Power** | — | LUT / FF / BRAM `[待填入]`（上限 ≤ 80%） | Power `[x.xx] W` |
+### 7.1 多規模效能對比表（對齊簡報架構：Cold Read / Warm Cache）
+
+> 參考課堂示範的 `1KB / 1MB / 50MB` 多量級比較方式，本專案以三組影像解析度量級進行對比，並同時區分 **Cold Read（冷讀取）** 與 **Warm Cache（暖快取）** 兩種 Linux 檔案系統狀態：
+> * **Cold Read**：測試前執行 `sync && echo 3 > /proc/sys/vm/drop_caches`，強制走實體 SD/USB I/O，反映真實啟動總延遲。
+> * **Warm Cache**：資料已在 Linux Page Cache 中重複執行，排除儲存裝置 I/O 瓶頸，檢視真實運算差距。
+
+| 測試規模（解析度 / 檔案大小） | 快取情境 | 評估指標 | PS 純軟體對照組 (`sw_baseline.c`) | PL 硬體加速 (`parking_ip_v1_0`) | 加速倍率 / 降幅 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **小：`320×240` (0.29 MB)** | Cold Read | CalcTime / TotalTime / CPU% 峰值 | `[待實測]` / `[待實測]` / `[待實測]` | `[待實測]` / `[待實測]` / `[待實測]` | `[待實測]` |
+| **小：`320×240` (0.29 MB)** | Warm Cache | CalcTime / TotalTime / CPU% 峰值 | `[待實測]` / `[待實測]` / `[待實測]` | `[待實測]` / `[待實測]` / `[待實測]` | `[待實測]` |
+| **中：`640×480` (1.17 MB，MVP 基準)** | Cold Read | CalcTime / TotalTime / CPU% 峰值 | `[待實測]` / `[待實測]` / `[待實測]` | `[待實測]` / `[待實測]` / `[待實測]` | `[待實測]` |
+| **中：`640×480` (1.17 MB，MVP 基準)** | Warm Cache | CalcTime / TotalTime / CPU% 峰值 | `[待實測]` / `[待實測]` / `[待實測]` | `[待實測]` / `[待實測]` / `[待實測]` | `[待實測]` |
+| **大：`1280×720` (3.52 MB，選測)** | Cold Read | CalcTime / TotalTime / CPU% 峰值 | `[待實測]` / `[待實測]` / `[待實測]` | `[待實測]` / `[待實測]` / `[待實測]` | `[待實測]` |
+| **大：`1280×720` (3.52 MB，選測)** | Warm Cache | CalcTime / TotalTime / CPU% 峰值 | `[待實測]` / `[待實測]` / `[待實測]` | `[待實測]` / `[待實測]` / `[待實測]` | `[待實測]` |
+
+> 量測方法建議：時間使用 C 函式 `clock_gettime(CLOCK_MONOTONIC, ...)` 分段包夾「純運算區段（`CalcTime`）」與「含讀檔＋搬運＋運算區段（`TotalTime`）」；`CPU % 峰值` 可搭配執行期間解析 `/proc/stat` 或 `top -b -d 0.1` 取樣。
+
+### 7.2 Memory `#access` 分析（`640×480` 單幀基準）
+
+| 指標項目 | 理論推算值（`AXI-M` 32-bit, Burst-16） | 硬體暫存器實測值 | 說明 |
+| :--- | :--- | :--- | :--- |
+| **單幀原始影像總位元組** | `640 × 480 × 4 Bytes = 1,228,800 Bytes` (1.17 MiB) | — | 每像素 4-Byte 對齊（`0x00RRGGBB`） |
+| **AXI Read Beats (`0x20 REG_RD_CNT`)** | `307,200` beats | `[待實測]` | 每拍 4 Bytes，單次串流讀完 |
+| **AXI Read Burst 交易次數** | `307,200 ÷ 16 = 19,200` bursts | `[待實測]` | 每次 Burst-16 = 64 Bytes（整除無殘拍） |
+| **AXI Write Beats (`0x24 REG_WR_CNT`)** | `0` beats | `[待實測]` | 灰階與邊緣全於 BRAM Line Buffer 內消化，不寫回 DDR3 |
+
+### 7.3 Hard PPA：Area & Power（Vivado Implementation Report）
+
+| 資源／功耗項目 | Zynq-7020 總量上限 | 實測使用量 | 使用率 / 評估 |
+| :--- | :--- | :--- | :--- |
+| **Slice LUTs** | `53,200` | `[待實測]` | `[待實測]` %（限制 ≤ 80%） |
+| **Slice Registers (FF)** | `106,400` | `[待實測]` | `[待實測]` % |
+| **Block RAM Tile** | `140` | `[待實測]` | `[待實測]` %（限制 ≤ 80%） |
+| **DSP48E1** | `220` | `[待實測]` | `[待實測]` % |
+| **Total On-Chip Power** | — | `[待實測]` W | PS 動態 + PL 邏輯功耗 |
+
+---
+
+## 8. 開源授權合規表與系統限制 / 後續擴充
+
+### 8.1 軟體與函式庫授權盤點
+
+| 元件／工具 | 授權類型 | 合規注意事項 |
+| :--- | :--- | :--- |
+| Linux Kernel 4.14 & `parking_drv.ko` | **GPL-2.0** | 驅動需宣告 `MODULE_LICENSE("GPL")`，衍生核心模組散布時須留意開源義務 |
+| SQLite（本地斷網快取） | **Public Domain** | 無著作權限制，可自由嵌入應用層 |
+| curl / OpenSSL（HTTPS 傳輸） | **curl (MIT-like) / Apache-2.0** | 保留版權聲明即可 |
+| Python OpenCV（僅主機端 Golden Model） | **Apache-2.0** | 未打包進開發板執行環境，僅用於產生測試 `.hex` 與標準答案 |
+| 本專案自撰 RTL / App / Apps Script | 自訂（課程專題） | 建議於 Repo 補上 `LICENSE` 檔明確授權 |
+
+### 8.2 系統限制與 Phase 2 擴充規劃
+
+* **DDR3 快取一致性（Cache Coherency）**：`edge_app.c` 寫入測試圖至 DDR3 緩衝區後、`B3` 啟動 `S_AXI_HP0` 讀取前，須確保使用非快取連續記憶體（`dma_alloc_coherent`）或確實執行 cache flush，避免 PL 讀到 CPU 快取前的舊資料。
+* **USB Wi-Fi 驅動風險**：PetaLinux 2018.3（Kernel 4.14）多數市售 USB Wi-Fi 需額外編譯驅動與韌體，建議優先選用 **USB 轉 RJ45 有線網卡** 或板載 `eth0`。
+* **後續擴充項目**：整合 UVC / MIPI-CSI 實體攝影機（`/dev/video*` V4L2 管線）、光耦合繼電器接駁實體柵欄馬達、TLS 1.2+ 憑證驗證、Watchdog 與雙向 IN/OUT 車位計數。
