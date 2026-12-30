@@ -178,7 +178,7 @@ flowchart TB
   3. **擴充位址寬度與門檻暫存器**：`C_S00_AXI_ADDR_WIDTH` 由 `4` 擴增為 `6`，ROI 拆為 `0x10`/`0x14` 避免 `640×480` 座標 8-bit 溢位，並補齊 `0x28 REG_THRESH` 對應 `B4` 參數設定。
   4. **加入純軟體對照組與檔案系統快取考量**：新增 `sw_baseline.c`（對照組）以及 Cold Read / Warm Cache 量測規範。
 
-### 3.2 各層「A 方塊」規格卡（External Interface vs. Internal Spec）
+### 3.2 各層「方塊」規格卡（External Interface vs. Internal Spec）
 
 #### 【PL 硬體層】`parking_ip_v1_0`（Soft IP）
 
