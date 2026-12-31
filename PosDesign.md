@@ -401,12 +401,12 @@ flowchart TB
 ```mermaid
 stateDiagram-v2
     [*] --> S_IDLE
-    S_IDLE --> S_CFG_LATCH : start_pulse == 1\n鎖存 img_base / total_beats / rd_cnt=0 / err_flag=0
-    S_CFG_LATCH --> S_AR_REQ : 計算 cur_beats (尾段與 4KB 邊界截斷)\naraddr, arlen=cur_beats-1, arsize=2, arburst=INCR
+    S_IDLE --> S_CFG_LATCH : start_pulse == 1<br/>鎖存 img_base / total_beats / rd_cnt=0 / err_flag=0
+    S_CFG_LATCH --> S_AR_REQ : 計算 cur_beats (尾段與 4KB 邊界截斷)<br/>araddr, arlen=cur_beats-1, arsize=2, arburst=INCR
     S_AR_REQ --> S_AR_REQ : !(arvalid && arready)
-    S_AR_REQ --> S_R_BURST : arvalid && arready\narvalid=0, rready=1
-    S_R_BURST --> S_R_BURST : rvalid && rready && !rlast\n送 RGB888 至 B4, rd_cnt++\n若 rresp != OKAY 則逐拍鎖存 err_flag=1
-    S_R_BURST --> S_CHECK_DONE : rvalid && rready && rlast\n若 rresp != OKAY 亦鎖存 err_flag=1\naddr += cur_beats*4, beats_left -= cur_beats
+    S_AR_REQ --> S_R_BURST : arvalid && arready<br/>arvalid=0, rready=1
+    S_R_BURST --> S_R_BURST : rvalid && rready && !rlast<br/>送 RGB888 至 B4, rd_cnt++<br/>若 rresp != OKAY 則逐拍鎖存 err_flag=1
+    S_R_BURST --> S_CHECK_DONE : rvalid && rready && rlast<br/>若 rresp != OKAY 亦鎖存 err_flag=1<br/>addr += cur_beats*4, beats_left -= cur_beats
     S_CHECK_DONE --> S_ERROR : err_flag == 1
     S_CHECK_DONE --> S_AR_REQ : err_flag == 0 && beats_left > 0
     S_CHECK_DONE --> S_DONE_IRQ : err_flag == 0 && beats_left == 0
@@ -419,15 +419,15 @@ stateDiagram-v2
 ```mermaid
 stateDiagram-v2
     [*] --> A_WAIT_IRQ
-    A_WAIT_IRQ --> A_TRIG_PL : read() 回傳 evt.status & 0x01 (irq_sw7)\n寫入 img_base/meta/thresh + start=1
+    A_WAIT_IRQ --> A_TRIG_PL : read() 回傳 evt.status & 0x01 (irq_sw7)<br/>寫入 img_base/meta/thresh + start=1
     A_TRIG_PL --> A_WAIT_DONE : 阻塞等待 read()
     A_WAIT_DONE --> A_ERR_ABORT : read() 回傳 evt.status & 0x10 (axi_err)
     A_ERR_ABORT --> A_WAIT_IRQ : 記錄異常日誌，不開閘
-    A_WAIT_DONE --> A_OCR_CROP : read() 回傳 evt.status & 0x02 (irq_done)\n讀取 ROI (0x10/0x14) 與 rd_cnt (0x20)
-    A_OCR_CROP --> A_LOG_SQLITE : mmap DDR3 裁切 ROI\n字元模板比對產出車牌字串
-    A_LOG_SQLITE --> A_OPEN_GATE : 本地寫入 SQLite (synced=0)\n不等待網路以免卡閘門
+    A_WAIT_DONE --> A_OCR_CROP : read() 回傳 evt.status & 0x02 (irq_done)<br/>讀取 ROI (0x10/0x14) 與 rd_cnt (0x20)
+    A_OCR_CROP --> A_LOG_SQLITE : mmap DDR3 裁切 ROI<br/>字元模板比對產出車牌字串
+    A_LOG_SQLITE --> A_OPEN_GATE : 本地寫入 SQLite (synced=0)<br/>不等待網路以免卡閘門
     A_OPEN_GATE --> A_WAIT_CLOSE : write() ctrl=0x02 (LED0 亮)
-    A_WAIT_CLOSE --> A_WAIT_IRQ : 放行 3 秒後 write() ctrl=0x00\n(實際落閘仍受 PL 防砸 SW6 保護)
+    A_WAIT_CLOSE --> A_WAIT_IRQ : 放行 3 秒後 write() ctrl=0x00<br/>(實際落閘仍受 PL 防砸 SW6 保護)
 ```
 
 ### 4.3 端到端資料與控制流程 (AoV Flowchart)
