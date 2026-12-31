@@ -13,6 +13,7 @@ module axi_master_reader #(
     output wire        pix_valid,
     output wire [31:0] pix_data,
     input  wire        pix_ready,
+    output wire        busy,
     output reg         frame_done,      // 單拍正常完成脈衝
     output reg         axi_err_pulse,   // 單拍 AXI 異常脈衝
     output reg  [31:0] mem_rd_cnt,      // -> B2 0x20
@@ -38,7 +39,7 @@ module axi_master_reader #(
     input  wire        M_AXI_RVALID,
     output wire        M_AXI_RREADY,
 
-    // 未用 AXI4 Write 通道 Tie-off (避免 Vivado SmartConnect 警告)
+    // 未使用 Write 通道 Tie-off
     output wire [0:0]  M_AXI_AWID,
     output wire [31:0] M_AXI_AWADDR,
     output wire [7:0]  M_AXI_AWLEN,
@@ -60,13 +61,12 @@ module axi_master_reader #(
     input  wire        M_AXI_BVALID,
     output wire        M_AXI_BREADY
 );
-    // 常數與 Write 通道 Tie-off
     assign mem_wr_cnt    = 32'd0;
     assign M_AXI_ARID    = 1'b0;
     assign M_AXI_ARSIZE  = 3'b010;  // 4 Bytes / beat
     assign M_AXI_ARBURST = 2'b01;   // INCR
     assign M_AXI_ARLOCK  = 1'b0;
-    assign M_AXI_ARCACHE = 4'b0011; // HP0 DDR3 建議設定
+    assign M_AXI_ARCACHE = 4'b0011; // Non-cacheable bufferable (HP0 DDR3)
     assign M_AXI_ARPROT  = 3'b000;
     assign M_AXI_ARQOS   = 4'b0000;
 
@@ -86,7 +86,6 @@ module axi_master_reader #(
     assign M_AXI_WVALID  = 1'b0;
     assign M_AXI_BREADY  = 1'b0;
 
-    // FSM 狀態定義
     localparam [2:0]
         S_IDLE       = 3'd0,
         S_CFG_LATCH  = 3'd1,
@@ -102,12 +101,14 @@ module axi_master_reader #(
     reg [7:0]  cur_beats_reg;
     reg        err_flag;
 
-    // 組合邏輯計算下一段 Burst 長度（同時防尾段與 4KB 邊界）
-    wire [10:0] beats_to_4k = (13'd4096 - {1'b0, cur_addr[11:0]}) >> 2;
+    // 動態計算 Burst 長度：同時防止超過尾段與跨 4KB 邊界
+    wire [12:0] bytes_to_4k = 13'd4096 - {1'b0, cur_addr[11:0]};
+    wire [10:0] beats_to_4k = bytes_to_4k[12:2];
     wire [31:0] max_burst   = (beats_left < BURST_LEN) ? beats_left : BURST_LEN;
     wire [31:0] calc_beats  = ({21'd0, beats_to_4k} < max_burst) ? {21'd0, beats_to_4k} : max_burst;
     wire [7:0]  next_beats  = (calc_beats == 32'd0) ? 8'd1 : calc_beats[7:0];
 
+    assign busy         = (state != S_IDLE);
     assign M_AXI_RREADY = (state == S_R_BURST) && pix_ready;
     assign pix_valid    = (state == S_R_BURST) && M_AXI_RVALID;
     assign pix_data     = M_AXI_RDATA;
