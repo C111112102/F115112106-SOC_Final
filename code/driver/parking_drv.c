@@ -12,6 +12,7 @@
 #include <linux/of_irq.h>
 #include <linux/wait.h>
 #include <linux/spinlock.h>
+#include <linux/mutex.h>
 
 #define PARKING_BASE_ADDR   0x43C00000
 #define PARKING_MAP_SIZE    0x1000
@@ -31,6 +32,7 @@
 
 #define EVT_RING_SIZE       8
 
+/* API 契約：sizeof == 20 Bytes */
 struct parking_evt {
     u32 status;
     u32 roi_x;
@@ -39,6 +41,7 @@ struct parking_evt {
     u32 wr_cnt;
 };
 
+/* API 契約：sizeof == 16 Bytes */
 struct parking_cmd {
     u32 ctrl;
     u32 img_base;
@@ -49,8 +52,9 @@ struct parking_cmd {
 static void __iomem *ip_base;
 static int linux_irq = -1;
 static DECLARE_WAIT_QUEUE_HEAD(irq_wq);
+static DEFINE_MUTEX(wr_lock);
 
-/* ISR 快照環形緩衝區（防止清中斷前讀不到 status 旗標） */
+/* ISR 快照環形緩衝區：先存狀態再寫 0x08 清中斷 */
 static DEFINE_SPINLOCK(evt_lock);
 static struct parking_evt evt_ring[EVT_RING_SIZE];
 static unsigned int ring_head = 0, ring_tail = 0, ring_cnt = 0;
@@ -60,14 +64,14 @@ static irqreturn_t parking_isr(int irq, void *dev_id)
     struct parking_evt evt;
     unsigned long flags;
 
-    /* 先快照硬體狀態，再寫 0x08 清中斷 */
     evt.status = ioread32(ip_base + REG_STATUS);
     evt.roi_x  = ioread32(ip_base + REG_ROI_X);
     evt.roi_y  = ioread32(ip_base + REG_ROI_Y);
     evt.rd_cnt = ioread32(ip_base + REG_RD_CNT);
     evt.wr_cnt = ioread32(ip_base + REG_WR_CNT);
 
-    iowrite32(0x01, ip_base + REG_IRQ_CLR);
+    /* bit[0] 清 IRQ 與 cause；bit[1] 清 AXI 錯誤鎖存 */
+    iowrite32(0x03, ip_base + REG_IRQ_CLR);
 
     spin_lock_irqsave(&evt_lock, flags);
     if (ring_cnt < EVT_RING_SIZE) {
@@ -116,10 +120,13 @@ static ssize_t parking_write(struct file *file, const char __user *buf, size_t l
     if (copy_from_user(&cmd, buf, sizeof(cmd)))
         return -EFAULT;
 
+    mutex_lock(&wr_lock);
     if (cmd.img_base)   iowrite32(cmd.img_base,   ip_base + REG_IMG_BASE);
     if (cmd.img_meta)   iowrite32(cmd.img_meta,   ip_base + REG_IMG_META);
     if (cmd.thresh_cfg) iowrite32(cmd.thresh_cfg, ip_base + REG_THRESH);
     iowrite32(cmd.ctrl, ip_base + REG_CTRL);
+    mutex_unlock(&wr_lock);
+
     return sizeof(cmd);
 }
 
@@ -136,7 +143,7 @@ static struct miscdevice parking_miscdev = {
     .mode  = 0666,
 };
 
-/* 承接 HW4：相容 PetaLinux 2018.3 (Kernel 4.14) 動態映射 GIC SPI #61 */
+/* 相容 PetaLinux 2018.3 (Kernel 4.14)：動態映射 GIC SPI #61 */
 static int map_hw_spi_irq(unsigned int hwirq)
 {
     struct device_node *np;
@@ -148,7 +155,8 @@ static int map_hw_spi_irq(unsigned int hwirq)
     if (np) {
         irq = irq_of_parse_and_map(np, 0);
         of_node_put(np);
-        if (irq > 0) return irq;
+        if (irq > 0)
+            return irq;
     }
 
     np = of_find_compatible_node(NULL, NULL, "arm,cortex-a9-gic");
@@ -179,7 +187,7 @@ static int __init parking_init(void)
         return -ENOMEM;
 
     iowrite32(0x00, ip_base + REG_CTRL);
-    iowrite32(0x03, ip_base + REG_IRQ_CLR); /* 清中斷與錯誤鎖存 */
+    iowrite32(0x03, ip_base + REG_IRQ_CLR);
 
     linux_irq = map_hw_spi_irq(HW_SPI_IRQ_ID);
     if (linux_irq <= 0) {
@@ -211,8 +219,10 @@ static void __exit parking_exit(void)
     misc_deregister(&parking_miscdev);
     if (linux_irq > 0)
         free_irq(linux_irq, NULL);
-    if (ip_base)
+    if (ip_base) {
+        iowrite32(0x03, ip_base + REG_IRQ_CLR);
         iounmap(ip_base);
+    }
     pr_info("parking_io: unloaded\n");
 }
 
