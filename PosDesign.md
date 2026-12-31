@@ -179,7 +179,7 @@ flowchart TB
   3. **擴充位址寬度與門檻對齊**：`C_S00_AXI_ADDR_WIDTH` 由 `4` 擴增為 `6`，ROI 拆為 `0x10`/`0x14` 避免 `640×480` 座標溢位，並補齊 `0x28 REG_THRESH`（定義 Sobel 飽和截斷至 8-bit `0～255`，與 OpenCV `convertScaleAbs` 一致）。
   4. **消除中斷與執行緒競態**：修正 `B5` ISR 為「先讀 `0x0C` 鎖存來源，再寫 `0x08` 清除」；修正 `B6` 讀寫鎖分離，避免阻塞式 `read()` 鎖死遠端開閘 `write()`。
 
-### 3.2 各層「A 方塊」規格卡（External Interface vs. Internal Spec）
+### 3.2 各層「方塊」規格卡（External Interface vs. Internal Spec）
 
 #### 【PL 硬體層】`parking_ip_v1_0`（Soft IP）
 
