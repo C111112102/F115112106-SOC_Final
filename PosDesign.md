@@ -8,7 +8,7 @@
 
 1. [專案總覽與 PS / PL 軟硬體分層架構](#1-專案總覽與-ps--pl-軟硬體分層架構)
 2. [工程需求規格書 (Specifications)](#2-工程需求規格書-specifications)
-3. [系統分層拆解與「A 方塊」規格卡 (Analysis / Breakdown)](#3-系統分層拆解與a-方塊規格卡-analysis--breakdown)
+3. [系統分層拆解與「A 方塊」規格卡 (Analysis / Breakdown)](#3-系統分層拆解與方塊規格卡-analysis--breakdown)
 4. [詳細設計：暫存器、FSM、流程圖與 API 契約 (Design)](#4-詳細設計暫存器fsm流程圖與-api-契約-design)
 5. [專案目錄、建置部署與核心程式碼骨架 (Code Structure)](#5-專案目錄建置部署與核心程式碼骨架-code-structure)
 6. [驗證與測試報告 (Verification: Expected vs. Measured)](#6-驗證與測試報告-verification-expected-vs-measured)
