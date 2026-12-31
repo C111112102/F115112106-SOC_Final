@@ -399,19 +399,19 @@ flowchart TB
 #### （1）PL 端 B3 `AXI-M` Master FSM（Burst-16 讀取 DDR3）
 
 ```mermaid
-stateDiagram-v2
-    [*] --> S_IDLE
-    S_IDLE --> S_CFG_LATCH : start_pulse == 1<br/>鎖存 img_base / total_beats / rd_cnt=0 / err_flag=0
-    S_CFG_LATCH --> S_AR_REQ : 計算 cur_beats (尾段與 4KB 邊界截斷)<br/>araddr, arlen=cur_beats-1, arsize=2, arburst=INCR
-    S_AR_REQ --> S_AR_REQ : !(arvalid && arready)
-    S_AR_REQ --> S_R_BURST : arvalid && arready<br/>arvalid=0, rready=1
-    S_R_BURST --> S_R_BURST : rvalid && rready && !rlast<br/>送 RGB888 至 B4, rd_cnt++<br/>若 rresp != OKAY 則逐拍鎖存 err_flag=1
-    S_R_BURST --> S_CHECK_DONE : rvalid && rready && rlast<br/>若 rresp != OKAY 亦鎖存 err_flag=1<br/>addr += cur_beats*4, beats_left -= cur_beats
-    S_CHECK_DONE --> S_ERROR : err_flag == 1
-    S_CHECK_DONE --> S_AR_REQ : err_flag == 0 && beats_left > 0
-    S_CHECK_DONE --> S_DONE_IRQ : err_flag == 0 && beats_left == 0
-    S_DONE_IRQ --> S_IDLE : 發單拍 frame_done
-    S_ERROR --> S_IDLE : 維持 REG_STATUS[4]=1 並發異常通知脈衝
+flowchart TD
+    START([開始]) --> S_IDLE[S_IDLE]
+    S_IDLE -->|"start_pulse == 1<br/>鎖存 img_base / total_beats / rd_cnt=0 / err_flag=0"| S_CFG_LATCH
+    S_CFG_LATCH -->|"計算 cur_beats (尾段與 4KB 邊界截斷)<br/>araddr, arlen=cur_beats-1, arsize=2, arburst=INCR"| S_AR_REQ
+    S_AR_REQ -->|"!(arvalid && arready)"| S_AR_REQ
+    S_AR_REQ -->|"arvalid && arready<br/>arvalid=0, rready=1"| S_R_BURST
+    S_R_BURST -->|"rvalid && rready && !rlast<br/>送 RGB888 至 B4, rd_cnt++<br/>若 rresp != OKAY 則逐拍鎖存 err_flag=1"| S_R_BURST
+    S_R_BURST -->|"rvalid && rready && rlast<br/>若 rresp != OKAY 亦鎖存 err_flag=1<br/>addr += cur_beats*4, beats_left -= cur_beats"| S_CHECK_DONE
+    S_CHECK_DONE -->|"err_flag == 1"| S_ERROR
+    S_CHECK_DONE -->|"err_flag == 0 && beats_left > 0"| S_AR_REQ
+    S_CHECK_DONE -->|"err_flag == 0 && beats_left == 0"| S_DONE_IRQ
+    S_DONE_IRQ -->|"發單拍 frame_done"| S_IDLE
+    S_ERROR -->|"維持 REG_STATUS[4]=1 並發異常通知脈衝"| S_IDLE
 ```
 
 #### （2）PS 端 B6 `edge_app.c` 主流程 FSM（執行緒 `T1`，對應白板「`FSM 自己`」）
