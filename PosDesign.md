@@ -53,7 +53,7 @@ flowchart TB
             VFS["Linux VFS 檔案系統<br/>(Page Cache：Cold Read / Warm Cache)"]
         end
         subgraph PS_DRV["3. Linux 核心驅動層 (Kernel Space)"]
-            USB_DRV["USB Host Driver + USB NIC 驅動<br/>(asix / ax88179_178a / r8152)"]
+            USB_DRV["USB Host Driver + USB 網卡驅動<br/>(Wi-Fi: cfg80211/mac80211 + rtl8xxxu / rt2800usb<br/>或有線備援: asix / r8152)"]
             ETH_DRV["Ethernet Driver (eth0 備援)"]
             P_DRV["B5 parking_drv.ko (/dev/parking_io)<br/>含 IP 控制、IRQ #61 ISR 與 LED/SW GPIO"]
         end
@@ -108,7 +108,7 @@ flowchart TB
 | :--- | :--- | :--- | :--- |
 | **PS — 應用層** | `app 流程`（`FSM 自己`、`CRC32 對照組`） | `B6 edge_app.c` + `sw_baseline.c` | 自訂停車場事件狀態機，並以純 ARM C 實作相同灰階／Sobel／投影演算法作為效能與正確性對照組 |
 | **PS — 服務／FS** | `Samba`（`eth driver`、`file sys`） | `HTTPS JSON (curl)` + `SQLite` + `Linux VFS` | 以雲端試算表取代區網 Samba 共享，並以本地 SQLite 與 SD 卡檔案系統達成斷網續傳與測試圖讀取 |
-| **PS — USB 驅動** | `USB host drv`（`host driver`） | Linux `USB Host` + USB 網卡驅動 | 支援 USB 轉 RJ45 有線網卡（建議 `asix`/`ax88179_178a`/`r8152` 晶片）供對外連線；板載 `eth0` 作備援 |
+| **PS — USB 驅動** | `USB host drv`（`host driver`） | Linux `USB Host` + USB 網卡驅動 | 支援 150Mbps 2.4GHz Wireless-N USB 2.0 Wi-Fi 網卡（介面 `wlan0`，需於 PetaLinux Kernel 4.14 開啟 `cfg80211`/`mac80211` 與對應晶片驅動 `rtl8xxxu` 或 `rt2800usb`）；亦相容 USB 有線網卡（`eth1`）與板載 RJ45（`eth0`）作為備援。 |
 | **PS — IP 驅動** | `CRC32 driver (Linux)` | `B5 parking_drv.ko`（`/dev/parking_io`） | 透過 `ioremap(0x43C00000)` 映射暫存器、綁定 `IRQ #61` 與 `wait_queue` 喚醒上層 |
 | **PS — GPIO 驅動** | `LED + SW GPIO drv.` | 整合於 `B5 parking_drv.ko`（承接 HW4 `blink.ko`） | 透過暫存器 `0x00`／`0x04` 讀取地感／防砸開關與下達開關閘指令 |
 | **PL — Soft IP** | `CRC32 (soft IP)`（`AXI-S` + `AXI-M`） | `parking_ip_v1_0`（`B2` `AXI-S` + `B3` `AXI-M` + `B4`） | `AXI-S` 接收 CPU 設定與回報 ROI／計數；`AXI-M` 主動透過 `S_AXI_HP0` Burst 讀取 DDR3 影像 |
@@ -285,13 +285,14 @@ flowchart TB
 **網路與 USB 驅動子層（Kernel 內建 / 模組）**
 ```text
 ┌─────────────────── 外部介面 ───────────────────┐
-│ inputs : USB 網卡 / 板載 RJ45 實體封包         │
-│ outputs: eth1 / wlan0 / eth0 Linux 網路介面    │
+│ inputs : USB Wi-Fi 網卡 / 板載 RJ45 實體封包   │
+│ outputs: wlan0 (主連網) / eth0 (備援) 網路介面 │
 ├─────────────────── 內部規格 ───────────────────┤
-│ param  : 晶片驅動 (asix / ax88179_178a /       │
-│          r8152)；優先選用免編譯有線 USB NIC    │
+│ param  : 150Mbps 2.4GHz Wireless-N (Wi-Fi 4)   │
+│          cfg80211/mac80211 + rtl8xxxu/rt2800usb│
+│          (或外掛 .ko；亦相容有線 eth1 / eth0)  │
 │ method : 透過 Zynq PS USB Host / GEM Hard IP   │
-│          提供 TCP/IP 連網能力給 curl 與遠端端  │
+│          提供 TCP/IP 連網能力給 curl 與遠端網頁│
 └────────────────────────────────────────────────┘
 ```
 
@@ -507,8 +508,16 @@ module sensor_gate_ctrl (
         end
     end
 
+    // -----------------------------------------------------------------
+    // 硬體防砸互鎖與 LED 狀態輸出 (對應高科大 Zynq-7020 開發板腳位)
+    //   leds_8bits[0] (M15 / LED0) : gate_actual_open (閘門實際開關狀態)
+    //   leds_8bits[1] (L15 / LED1) : sw6_crush        (防砸感測觸發指示)
+    //   leds_8bits[2] (P16 / LED2) : irq_cause[1]     (B4 影像定位完成)
+    //   leds_8bits[3] (J16 / LED3) : irq_out          (硬體中斷 IRQ #61)
+    //   leds_8bits[7:4]            : 保留 (預設 0)
+    // -----------------------------------------------------------------
     assign gate_actual_open = gate_open_cmd | sw6_crush;
-    assign leds_8bits = {4'b0, irq_out, irq_cause[1], sw6_crush, gate_actual_open};
+    assign leds_8bits       = {4'b0, irq_out, irq_cause[1], sw6_crush, gate_actual_open};
 endmodule
 ```
 
@@ -684,5 +693,5 @@ function doGet(e) {
 ### 8.2 系統限制與 Phase 2 擴充規劃
 
 * **DDR3 快取一致性（Cache Coherency）**：`edge_app.c` 寫入測試圖至 DDR3 緩衝區後、`B3` 啟動 `S_AXI_HP0` 讀取前，須確保使用非快取連續記憶體（`dma_alloc_coherent`）或確實執行 cache flush，避免 PL 讀到 CPU 快取前的舊資料。
-* **USB Wi-Fi 驅動風險**：PetaLinux 2018.3（Kernel 4.14）多數市售 USB Wi-Fi 需額外編譯驅動與韌體，建議優先選用 **USB 轉 RJ45 有線網卡** 或板載 `eth0`。
+- **USB Wi-Fi 驅動與連線管理**：本專案選用支援 Linux 之 150Mbps 2.4GHz Wireless-N (Wi-Fi 4) USB 2.0 網卡。在 PetaLinux 2018.3（Kernel 4.14）下需確認 `lsusb` 晶片 ID（常見為 Realtek `0bda:8176`/`0bda:8179` 或 Ralink `148f:5370`），並於 `petalinux-config -c kernel` 啟用 `cfg80211`/`mac80211` 及對應驅動（`rtl8xxxu` / `rt2800usb`）；若晶片較新無內建驅動，則以外掛 `.ko` 方式交叉編譯載入，並保留板載 `eth0` 有線網路作為 Demo 備援。
 * **後續擴充項目**：整合 UVC / MIPI-CSI 實體攝影機（`/dev/video*` V4L2 管線）、光耦合繼電器接駁實體柵欄馬達、TLS 1.2+ 憑證驗證、Watchdog 與雙向 IN/OUT 車位計數。
