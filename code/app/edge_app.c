@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <ctype.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -17,11 +18,11 @@
 #define IMG_H             480U
 #define EDGE_TH           80U
 #define ROW_TH            25U
-#define GATE_OPEN_SEC     3
+#define GATE_OPEN_MS      3000ULL
 #define SYNC_INTERVAL_SEC 2
 #define POLL_INTERVAL_SEC 2
 
-/* 替換為 B7 部署後取得之 Apps Script Web App URL */
+/* 部署 B7 後替換為實際 Apps Script Web App URL */
 #define GAS_URL "https://script.google.com/macros/s/YOUR_DEPLOY_ID/exec"
 
 struct parking_evt {
@@ -46,14 +47,24 @@ typedef enum {
     A_ERR_ABORT,
     A_OCR_CROP,
     A_LOG_SQLITE,
-    A_OPEN_GATE,
-    A_WAIT_CLOSE
+    A_OPEN_GATE
 } app_state_t;
 
 static int dev_fd = -1;
 static pthread_mutex_t dev_lock = PTHREAD_MUTEX_INITIALIZER;
 static sqlite3 *db = NULL;
 static pthread_mutex_t db_lock  = PTHREAD_MUTEX_INITIALIZER;
+
+/* 協調 T1 / T3 開閘時間，防止其中一條執行緒提早關閘 */
+static pthread_mutex_t gate_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t gate_close_at_ms = 0;
+
+static uint64_t now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
 
 static int send_cmd(uint32_t ctrl, uint32_t base, uint32_t meta, uint32_t thresh)
 {
@@ -65,14 +76,25 @@ static int send_cmd(uint32_t ctrl, uint32_t base, uint32_t meta, uint32_t thresh
     return (n == (ssize_t)sizeof(cmd)) ? 0 : -1;
 }
 
-static uint64_t now_ms(void)
+static void request_gate_open_ms(uint64_t hold_ms)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+    uint64_t deadline = now_ms() + hold_ms;
+    pthread_mutex_lock(&gate_lock);
+    if (deadline > gate_close_at_ms)
+        gate_close_at_ms = deadline;
+    pthread_mutex_unlock(&gate_lock);
+    send_cmd(0x02, 0, 0, 0);
 }
 
-/* 從 /dev/mem 映射 DDR3 影像緩衝區，裁切 ROI 並執行字元辨識 (此處示範二值化/模板對接介面) */
+static void sanitize_token(char *s)
+{
+    for (; *s; s++) {
+        if (!isalnum((unsigned char)*s) && *s != '-' && *s != '_')
+            *s = '_';
+    }
+}
+
+/* 從 /dev/mem 映射 DDR3 影像緩衝區，裁切 ROI 並執行字元辨識介面 */
 static void ocr_from_ddr_roi(uint16_t xmin, uint16_t xmax, uint16_t ymin, uint16_t ymax,
                              char *out_plate, size_t out_sz)
 {
@@ -100,18 +122,18 @@ static void ocr_from_ddr_roi(uint16_t xmin, uint16_t xmax, uint16_t ymin, uint16
         return;
     }
 
-    /* 計算 ROI 內灰階統計（可替換為你的 7x9 / 16x24 字元切割模板比對表） */
     int roi_w = xmax - xmin + 1;
     int roi_h = ymax - ymin + 1;
     uint64_t dark_cnt = 0;
     for (int y = ymin; y <= ymax; y++) {
         for (int x = xmin; x <= xmax; x++) {
-            uint32_t px = ddr_buf[y * IMG_W + x];
-            uint32_t r = (px >> 16) & 0xFF;
-            uint32_t g = (px >> 8)  & 0xFF;
-            uint32_t b =  px        & 0xFF;
+            uint32_t px   = ddr_buf[y * IMG_W + x];
+            uint32_t r    = (px >> 16) & 0xFF;
+            uint32_t g    = (px >> 8)  & 0xFF;
+            uint32_t b    =  px        & 0xFF;
             uint32_t gray = (r * 77 + g * 150 + b * 29) >> 8;
-            if (gray < 100) dark_cnt++;
+            if (gray < 100)
+                dark_cnt++;
         }
     }
     munmap(ddr_buf, img_bytes);
@@ -120,7 +142,7 @@ static void ocr_from_ddr_roi(uint16_t xmin, uint16_t xmax, uint16_t ymin, uint16
     printf("[OCR] ROI=%dx%d (%u,%u)-(%u,%u), dark_px=%llu\n",
            roi_w, roi_h, xmin, ymin, xmax, ymax, (unsigned long long)dark_cnt);
 
-    /* Demo 預設輸出；實作 OCR 時依切割字元與模板最小 Hamming 距離填入字串 */
+    /* 可在此替換為二值化字元切割與 Hamming 模板比對 */
     if (dark_cnt > 20)
         snprintf(out_plate, out_sz, "ABC-1234");
     else
@@ -146,7 +168,7 @@ static void init_db(void)
 
 static void insert_log(const char *plate, const char *status, uint64_t latency_ms)
 {
-    sqlite3_stmt *stmt;
+    sqlite3_stmt *stmt = NULL;
     pthread_mutex_lock(&db_lock);
     if (sqlite3_prepare_v2(db,
             "INSERT INTO logs(plate, status, latency_ms, synced) VALUES(?,?,?,0);",
@@ -160,7 +182,7 @@ static void insert_log(const char *plate, const char *status, uint64_t latency_m
     pthread_mutex_unlock(&db_lock);
 }
 
-/* T1: 主流程 FSM（阻塞等待 IRQ -> 啟 PL -> OCR -> 寫 SQLite -> 開閘 3 秒） */
+/* T1: 主流程 FSM（阻塞等待 IRQ -> 啟 PL -> OCR -> 寫 SQLite -> 請求開閘） */
 static void *t1_fsm_worker(void *arg)
 {
     (void)arg;
@@ -185,7 +207,7 @@ static void *t1_fsm_worker(void *arg)
             send_cmd(0x01,
                      IMG_BASE_ADDR,
                      (IMG_H << 16) | IMG_W,
-                     (ROW_TH << 8) | EDGE_TH);
+                     (ROW_TH << 8) | (EDGE_TH & 0xFF));
             st = A_WAIT_DONE;
             break;
 
@@ -224,13 +246,7 @@ static void *t1_fsm_worker(void *arg)
             break;
 
         case A_OPEN_GATE:
-            send_cmd(0x02, 0, 0, 0);
-            st = A_WAIT_CLOSE;
-            break;
-
-        case A_WAIT_CLOSE:
-            sleep(GATE_OPEN_SEC);
-            send_cmd(0x00, 0, 0, 0); /* 實際落閘仍受 PL 防砸 SW6 保護 */
+            request_gate_open_ms(GATE_OPEN_MS);
             st = A_WAIT_IRQ;
             break;
         }
@@ -243,7 +259,7 @@ static void *t2_sync_worker(void *arg)
 {
     (void)arg;
     while (1) {
-        sqlite3_stmt *stmt;
+        sqlite3_stmt *stmt = NULL;
         int id = -1;
         char plate[32] = {0}, status[16] = {0};
         long long latency = 0;
@@ -253,9 +269,11 @@ static void *t2_sync_worker(void *arg)
                 "SELECT id, plate, status, latency_ms FROM logs WHERE synced=0 ORDER BY id ASC LIMIT 1;",
                 -1, &stmt, NULL) == SQLITE_OK) {
             if (sqlite3_step(stmt) == SQLITE_ROW) {
+                const unsigned char *p_txt = sqlite3_column_text(stmt, 1);
+                const unsigned char *s_txt = sqlite3_column_text(stmt, 2);
                 id = sqlite3_column_int(stmt, 0);
-                snprintf(plate,  sizeof(plate),  "%s", (const char *)sqlite3_column_text(stmt, 1));
-                snprintf(status, sizeof(status), "%s", (const char *)sqlite3_column_text(stmt, 2));
+                snprintf(plate,  sizeof(plate),  "%s", p_txt ? (const char *)p_txt : "UNKNOWN");
+                snprintf(status, sizeof(status), "%s", s_txt ? (const char *)s_txt : "IN");
                 latency = sqlite3_column_int64(stmt, 3);
             }
             sqlite3_finalize(stmt);
@@ -264,6 +282,8 @@ static void *t2_sync_worker(void *arg)
 
         if (id >= 0) {
             char cmd[512], resp[256] = {0};
+            sanitize_token(plate);
+            sanitize_token(status);
             snprintf(cmd, sizeof(cmd),
                      "curl -s -L -k --max-time 5 -X POST -H 'Content-Type: application/json' "
                      "-d '{\"plate\":\"%s\",\"status\":\"%s\",\"latency_ms\":%lld}' '%s'",
@@ -273,12 +293,15 @@ static void *t2_sync_worker(void *arg)
                 size_t n = fread(resp, 1, sizeof(resp) - 1, fp);
                 resp[n] = '\0';
                 pclose(fp);
-                if (strstr(resp, "success")) {
+                if (strstr(resp, "\"success\"")) {
                     pthread_mutex_lock(&db_lock);
-                    sqlite3_prepare_v2(db, "UPDATE logs SET synced=1 WHERE id=?;", -1, &stmt, NULL);
-                    sqlite3_bind_int(stmt, 1, id);
-                    sqlite3_step(stmt);
-                    sqlite3_finalize(stmt);
+                    if (sqlite3_prepare_v2(db,
+                            "UPDATE logs SET synced=1 WHERE id=?;",
+                            -1, &stmt, NULL) == SQLITE_OK) {
+                        sqlite3_bind_int(stmt, 1, id);
+                        sqlite3_step(stmt);
+                        sqlite3_finalize(stmt);
+                    }
                     pthread_mutex_unlock(&db_lock);
                     printf("[T2] Synced id=%d plate=%s\n", id, plate);
                 }
@@ -303,16 +326,34 @@ static void *t3_remote_poll_worker(void *arg)
             size_t n = fread(resp, 1, sizeof(resp) - 1, fp);
             resp[n] = '\0';
             pclose(fp);
-            if (strstr(resp, "OPEN")) {
+            if (strstr(resp, "\"OPEN\"")) {
                 printf("[T3] Remote OPEN received!\n");
-                send_cmd(0x02, 0, 0, 0);
-                sleep(GATE_OPEN_SEC);
-                send_cmd(0x00, 0, 0, 0);
+                request_gate_open_ms(GATE_OPEN_MS);
             }
         }
         sleep(POLL_INTERVAL_SEC);
     }
     return NULL;
+}
+
+/* T4 輕量排程：在主執行緒定期檢查閘門截止時間，避免 T1/T3 互搶關閘 */
+static void gate_timer_loop(void)
+{
+    int is_open = 0;
+    while (1) {
+        uint64_t deadline, now = now_ms();
+        pthread_mutex_lock(&gate_lock);
+        deadline = gate_close_at_ms;
+        pthread_mutex_unlock(&gate_lock);
+
+        if (deadline > now) {
+            is_open = 1;
+        } else if (is_open) {
+            send_cmd(0x00, 0, 0, 0); /* 實際落閘仍受 PL 防砸 SW6 保護 */
+            is_open = 0;
+        }
+        usleep(100 * 1000);
+    }
 }
 
 int main(void)
@@ -323,12 +364,15 @@ int main(void)
     dev_fd = open(DEV_NODE, O_RDWR);
     if (dev_fd < 0) {
         perror("open /dev/parking_io");
+        sqlite3_close(db);
         return 1;
     }
 
     pthread_create(&th1, NULL, t1_fsm_worker, NULL);
     pthread_create(&th2, NULL, t2_sync_worker, NULL);
     pthread_create(&th3, NULL, t3_remote_poll_worker, NULL);
+
+    gate_timer_loop();
 
     pthread_join(th1, NULL);
     pthread_join(th2, NULL);
