@@ -1,13 +1,13 @@
 `timescale 1 ns / 1 ps
 
 module sensor_gate_ctrl #(
-    parameter integer DEBOUNCE_CYC = 1_000_000  // 100MHz 下 10ms；Testbench 可覆寫為 2
+    parameter integer DEBOUNCE_CYC = 1_000_000  // 100MHz 下為 10ms；Testbench 可覆寫為 2
 )(
     input  wire       clk,
     input  wire       rst_n,
-    input  wire [7:0] sws_8bits,        // [7]=SW7(J20) 地感, [6]=SW6(H20) 防砸
+    input  wire [7:0] sws_8bits,        // [7]=SW7(J20) 入口地感, [6]=SW6(H20) 防砸感測
     input  wire       accel_done_pulse, // 來自 B4 單拍完成脈衝
-    input  wire       axi_err_pulse,    // 來自 B3 單拍異常脈衝
+    input  wire       axi_err_pulse,    // 來自 B3 單拍 AXI 異常脈衝
     input  wire       gate_open_cmd,    // 來自 B2 0x00[1]
     input  wire       irq_clr,          // 來自 B2 0x08[0]
     input  wire       err_clr,          // 來自 B2 0x08[1] 或 start 脈衝
@@ -15,10 +15,10 @@ module sensor_gate_ctrl #(
     output reg  [1:0] irq_cause,        // [0]: SW7 觸發, [1]: B4 完成
     output reg        axi_err_latch,    // 接至 REG_STATUS[4]
     output wire       gate_actual_open, // 接至 REG_STATUS[3] 與 LED0
-    output wire [7:0] sw_sync,          // 同步/去彈跳後開關狀態 -> 0x04
+    output wire [7:0] sw_sync,          // 同步／去彈跳後開關狀態 -> 0x04
     output wire [7:0] leds_8bits
 );
-    // 1. 2-FF 同步器 (消除外部非同步機械開關亞穩態)
+    // 1. 2-FF 同步器：消除外部非同步機械開關亞穩態
     reg [7:0] sw_d1, sw_d2;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -72,7 +72,7 @@ module sensor_gate_ctrl #(
     wire sw6_crush   = sw6_db;
     assign sw_sync   = {sw7_db, sw6_db, sw_d2[5:0]};
 
-    // 3. 中斷與 AXI 錯誤鎖存 (新事件優先於清除)
+    // 3. 中斷與錯誤狀態鎖存（新事件優先於同拍清除）
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             irq_out       <= 1'b0;
@@ -102,9 +102,9 @@ module sensor_gate_ctrl #(
         end
     end
 
-    // 4. 硬體防砸互鎖輸出 (即使 Linux 當機，只要 SW6=1 強制維持開閘)
+    // 4. 硬體防砸互鎖輸出（即使 Linux 當機，SW6=1 仍強制開閘）
     assign gate_actual_open = gate_open_cmd | sw6_crush;
 
-    // LED0(M15): 實際開閘, LED1(L15): SW6防砸, LED2(P16): B4完成, LED3(J16): IRQ, LED4: AXI錯誤
+    // LED0: 實際開閘, LED1: SW6防砸, LED2: B4完成, LED3: IRQ, LED4: AXI錯誤
     assign leds_8bits = {3'b000, axi_err_latch, irq_out, irq_cause[1], sw6_crush, gate_actual_open};
 endmodule
